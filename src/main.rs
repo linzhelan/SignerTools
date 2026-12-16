@@ -1,0 +1,718 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+mod keys_page;
+mod profiles;
+mod sign_page;
+mod signing;
+mod verification;
+
+use gpui::{
+    App, Bounds, Context, Entity, ExternalPaths, Focusable, FontWeight, PathPromptOptions,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+};
+use gpui_component::{
+    Root, Theme,
+    input::{Input, InputState},
+};
+use keys_page::KeysPage;
+use profiles::{Profile, Profiles};
+use sign_page::SignPage;
+use std::{fmt::Display, path::PathBuf};
+use verification::{PackageKind, Verification};
+
+const INK: u32 = 0x16304d;
+const MUTED: u32 = 0x526782;
+const BORDER: u32 = 0xdce7f5;
+const BLUE: u32 = 0x215ac5;
+const SELECTED: u32 = 0xe4eeff;
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPOSITORY_URL: &str = "https://github.com/linzhelan/SignerTools";
+
+/// 验签页待查看的密钥库，需要 storePassword 才能读取条目信息。
+struct KeystoreInspect {
+    path: PathBuf,
+    password: Entity<InputState>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Sign,
+    Verify,
+    Keys,
+    Settings,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Sign => "签名",
+            Self::Verify => "验签",
+            Self::Keys => "签名管理",
+            Self::Settings => "设置",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Picker {
+    Sign,
+    Verify,
+    Import,
+    Output { sign_after: bool },
+}
+
+struct SignerTools {
+    page: Page,
+    store: Option<Profiles>,
+    profiles: Vec<Profile>,
+    startup_error: Option<String>,
+    busy: Option<&'static str>,
+    notice: Option<(bool, String)>,
+    signing: SignPage,
+    keys: KeysPage,
+    verification: Option<Verification>,
+    keystore: Option<KeystoreInspect>,
+}
+
+impl SignerTools {
+    fn new() -> Self {
+        let (store, profiles, startup_error) =
+            match Profiles::open().and_then(|store| store.load().map(|records| (store, records))) {
+                Ok((store, records)) => (Some(store), records, None),
+                Err(error) => (None, Vec::new(), Some(format!("无法读取签名配置：{error}"))),
+            };
+        Self {
+            page: Page::Sign,
+            store,
+            profiles,
+            startup_error,
+            busy: None,
+            notice: None,
+            signing: SignPage::default(),
+            keys: KeysPage::default(),
+            verification: None,
+            keystore: None,
+        }
+    }
+
+    fn choose(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.page;
+        let prompt = match picker {
+            Picker::Sign => "选择 APK 或 AAB",
+            Picker::Verify => "选择 APK、AAB 或密钥库",
+            Picker::Import => "选择密钥库文件",
+            Picker::Output { .. } => "选择签名输出目录",
+        };
+        let directories = matches!(picker, Picker::Output { .. });
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: matches!(picker, Picker::Sign),
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = dialog.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.page != page || view.busy.is_some() {
+                    return;
+                }
+                let paths = match picked {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                    Ok(Ok(_)) => return,
+                    _ => {
+                        view.notice = Some((false, "无法打开文件选择器。".into()));
+                        cx.notify();
+                        return;
+                    }
+                };
+                view.notice = None;
+                if matches!(picker, Picker::Sign | Picker::Verify)
+                    && paths
+                        .iter()
+                        .any(|path| PackageKind::from_path(path).is_none())
+                {
+                    let hint = if matches!(picker, Picker::Sign) {
+                        "请选择 .apk 或 .aab 文件。"
+                    } else {
+                        "请选择 .apk、.aab、.jks 或 .keystore 文件。"
+                    };
+                    view.notice = Some((false, hint.into()));
+                    cx.notify();
+                    return;
+                }
+                if let Picker::Sign = picker {
+                    view.signing.add_files(paths);
+                } else {
+                    let path = paths.into_iter().next().expect("path selected");
+                    match picker {
+                        Picker::Verify => view.verify_package(path, window, cx),
+                        Picker::Import => view.keys.start_import(path, window, cx),
+                        Picker::Output { sign_after } => {
+                            view.signing.output = Some(path);
+                            if sign_after && view.page == Page::Sign {
+                                view.sign_batch(window, cx);
+                            }
+                        }
+                        Picker::Sign => unreachable!(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn drop_files(&mut self, files: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let paths = files.paths();
+        match self.page {
+            Page::Sign => {
+                let packages: Vec<_> = paths
+                    .iter()
+                    .filter(|path| {
+                        PackageKind::from_path(path)
+                            .is_some_and(|kind| !kind.is_keystore())
+                    })
+                    .cloned()
+                    .collect();
+                self.notice = if packages.is_empty() {
+                    Some((false, "请拖入 APK 或 AAB 文件。".into()))
+                } else if packages.len() < paths.len() {
+                    Some((false, "已跳过 APK 和 AAB 以外的文件。".into()))
+                } else {
+                    None
+                };
+                self.signing.add_files(packages);
+            }
+            Page::Verify => match paths {
+                [path] if PackageKind::from_path(path).is_some() => {
+                    self.verify_package(path.clone(), window, cx)
+                }
+                _ => self.notice = Some((false, "请拖入单个 APK、AAB、JKS 或 keystore 文件。".into())),
+            },
+            Page::Keys => match paths {
+                [path] if path.is_file() => {
+                    self.notice = None;
+                    self.keys.start_import(path.clone(), window, cx);
+                }
+                _ => self.notice = Some((false, "请拖入单个密钥库文件。".into())),
+            },
+            Page::Settings => {}
+        }
+        cx.notify();
+    }
+
+    fn verify_package(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // 密钥库需要 storePassword，先进入密码输入状态。
+        if PackageKind::from_path(&path).is_some_and(|kind| kind.is_keystore()) {
+            self.verification = None;
+            let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+            password
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.keystore = Some(KeystoreInspect { path, password });
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        self.keystore = None;
+        self.verification = None;
+        self.work(
+            "正在验签…",
+            cx,
+            move || Ok::<_, std::io::Error>(verification::verify(&path)),
+            |view, result| view.verification = Some(result),
+        );
+    }
+
+    fn inspect_keystore(&mut self, cx: &mut Context<Self>) {
+        let Some(KeystoreInspect { path, password }) = &self.keystore else {
+            return;
+        };
+        let path = path.clone();
+        let file = path.display().to_string();
+        let password = password.read(cx).value().to_string();
+        self.work(
+            "正在读取密钥库…",
+            cx,
+            move || {
+                Ok::<_, std::io::Error>(
+                    verification::Tools::locate()?.inspect_keystore(&path, &password)?,
+                )
+            },
+            move |view, details| {
+                view.keystore = None;
+                view.verification = Some(Verification {
+                    file,
+                    status: "密钥库条目",
+                    details,
+                });
+            },
+        );
+    }
+
+    fn work<T: Send + 'static, E: Display + Send + 'static>(
+        &mut self,
+        message: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<T, E> + Send + 'static,
+        finish: impl FnOnce(&mut Self, T) + 'static,
+    ) {
+        self.busy = Some(message);
+        self.notice = None;
+        let job = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = None;
+                match result {
+                    Ok(value) => finish(view, value),
+                    Err(error) => view.notice = Some((false, error.to_string())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Render for SignerTools {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page;
+        let body = match page {
+            Page::Sign => self.render_sign(cx),
+            Page::Keys => self.render_keys(cx),
+            Page::Verify => self.render_verify(cx),
+            Page::Settings => self.render_settings(cx),
+        };
+        let editing = page == Page::Keys && self.keys.is_editing();
+        let workspace = div()
+            .id(("workspace", page as usize))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(
+                self.busy.is_none() && !editing && (page != Page::Keys || self.store.is_some()),
+                |view| {
+                    view.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0xf3f7ff)))
+                        .on_drop(cx.listener(|view, files: &ExternalPaths, window, cx| {
+                            view.drop_files(files, window, cx)
+                        }))
+                },
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px(px(32.0))
+                    .pt_6()
+                    .pb_3()
+                    .child(
+                        div()
+                            .text_size(px(27.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(page.title()),
+                    )
+                    .when_some(self.startup_error.as_ref(), |header, error| {
+                        header.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xa52d35))
+                                .child(error.clone()),
+                        )
+                    })
+                    .when_some(self.busy, |header, status| {
+                        header.child(div().text_sm().text_color(rgb(BLUE)).child(status))
+                    })
+                    .when_some(self.notice.as_ref(), |header, (ok, message)| {
+                        header.child(
+                            div()
+                                .id("notice")
+                                .max_h(px(104.0))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .px_3()
+                                .py_2()
+                                .bg(rgb(if *ok { 0xeaf6f2 } else { 0xfdf0f1 }))
+                                .text_sm()
+                                .text_color(rgb(if *ok { 0x216a50 } else { 0xa52d35 }))
+                                .child(message.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id((
+                        if editing { "form-body" } else { "page-body" },
+                        page as usize,
+                    ))
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px(px(32.0))
+                    .pt_2()
+                    .pb_6()
+                    .child(body),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .tab_group()
+            .on_key_down(|event, window, cx| {
+                if event.keystroke.key == "tab" {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
+            .bg(gpui::white())
+            .when(cfg!(windows), |view| view.font_family("Microsoft YaHei UI"))
+            .text_size(px(15.0))
+            .text_color(rgb(INK))
+            .child(
+                div()
+                    .w(px(176.0))
+                    .flex_shrink_0()
+                    .p_4()
+                    .pt_7()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .bg(rgb(0xf3f7fc))
+                    .border_r_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .ml_3()
+                            .mb_6()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("SignerTools"),
+                    )
+                    .children([Page::Sign, Page::Verify, Page::Keys, Page::Settings].map(|item| {
+                        div()
+                            .id(item.title())
+                            .tab_index(item as isize)
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .cursor_pointer()
+                            .focus(|style| style.border_color(rgb(BLUE)))
+                            .when(item == page, |row| {
+                                row.bg(rgb(SELECTED))
+                                    .text_color(rgb(BLUE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(item != page, |row| {
+                                row.hover(|style| style.bg(rgb(SELECTED)))
+                            })
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.page != item {
+                                    if view.page == Page::Keys && view.busy.is_none() {
+                                        view.keys.cancel_form();
+                                    }
+                                    view.page = item;
+                                    view.notice = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(item.title())
+                    })),
+            )
+            .child(workspace)
+    }
+}
+
+fn section_title(label: impl Into<gpui::SharedString>) -> gpui::Div {
+    div().font_weight(FontWeight::SEMIBOLD).child(label.into())
+}
+
+impl SignerTools {
+    fn render_verify(&self, cx: &Context<Self>) -> gpui::Div {
+        let busy = self.busy.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action(
+                            "open-verification",
+                            "打开文件",
+                            true,
+                            busy,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.choose(Picker::Verify, window, cx)
+                        })),
+                    )
+                    .when(self.verification.is_some() || self.keystore.is_some(), |row| {
+                        row.child(
+                            action(
+                                "close-verification",
+                                "关闭当前文件",
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.verification = None;
+                                view.keystore = None;
+                                view.notice = None;
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            )
+            .when(self.verification.is_none() && self.keystore.is_none(), |view| {
+                view.child(
+                    div()
+                        .px_4()
+                        .py_5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(0xf3f7fc))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK))
+                                .child("支持的文件格式"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("APK、AAB — 校验应用签名并显示证书指纹"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("jks、keystore — 查看密钥库中的证书与私钥条目（需 storePassword）"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(BLUE))
+                                .pt_1()
+                                .child("将单个文件拖到这里，或点击上方「打开文件」选择。"),
+                        ),
+                )
+            })
+            .when_some(self.keystore.as_ref(), |view, inspect| {
+                let password = inspect.password.clone();
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .pt_4()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("查看密钥库条目"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(inspect.path.display().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div().text_sm().child("storePassword"),
+                                        )
+                                        .child(Input::new(&password).aria_label("storePassword")),
+                                )
+                                .child(
+                                    action("inspect-keystore", "查看条目", true, busy).on_click(
+                                        cx.listener(|view, _, _, cx| view.inspect_keystore(cx)),
+                                    ),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.verification.as_ref(), |view, result| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .pt_4()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(result.status))
+                        .child(div().text_color(rgb(MUTED)).child(result.file.clone()))
+                        .child(div().text_size(px(13.0)).child(result.details.clone())),
+                )
+            })
+    }
+
+    fn render_settings(&self, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("关于"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("SignerTools 是一款 Android 桌面签名工具，支持 APK、AAB 的单个与批量签名、独立验签，以及 JKS、PKCS#12 签名密钥的导入与创建。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("当前版本"),
+                            )
+                            .child(div().text_sm().child(APP_VERSION)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("开源地址"))
+                    .child(
+                        div()
+                            .id("repository-link")
+                            .text_sm()
+                            .text_color(rgb(BLUE))
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url(REPOSITORY_URL);
+                            }))
+                            .child(REPOSITORY_URL),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("源码采用 MIT 许可证，欢迎反馈问题与贡献。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("数据存储"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("签名配置和密钥库保存在应用目录下的 ./data/keystores；storePassword 与 keyPassword 通过系统凭据库加密保存，不会以明文写入磁盘。"),
+                    ),
+            )
+    }
+}
+
+fn action(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    disabled: bool,
+) -> gpui_component::button::Button {
+    use gpui_component::{
+        Disableable,
+        button::{Button, ButtonVariants},
+    };
+    Button::new(id)
+        .label(label)
+        .when(primary, |button| button.primary())
+        .disabled(disabled)
+}
+
+fn main() {
+    gpui_platform::application().run(|cx: &mut App| {
+        gpui_component::init(cx);
+        Theme::update(cx, |theme| {
+            theme.colors.primary = rgb(BLUE).into();
+            theme.colors.button_primary = rgb(BLUE).into();
+            theme.colors.button_primary_hover = rgb(0x1c4fae).into();
+            theme.colors.button_primary_active = rgb(0x17428f).into();
+            theme.colors.button_primary_foreground = gpui::white();
+        });
+        let bounds = Bounds::centered(None, size(px(960.0), px(700.0)), cx);
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.0), px(520.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SignerTools".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(|_| SignerTools::new());
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                eprintln!("Unable to open SignerTools: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

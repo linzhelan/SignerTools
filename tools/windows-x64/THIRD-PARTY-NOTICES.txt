@@ -1,0 +1,11 @@
+SignerTools is distributed under the MIT License (LICENSE).
+
+Android apksigner and zipalign are the tools from Android SDK Build Tools 36.0.0.
+Upstream source: https://android.googlesource.com/platform/tools/apksig/
+Upstream source: https://android.googlesource.com/platform/build/+/refs/heads/main/tools/zipalign/
+Applicable third-party notices: android/NOTICE.txt in this directory, or tools/android/NOTICE.txt in the installed app.
+
+The Java runtime is generated with jlink from Eclipse Temurin 21.0.13.1+2 (Windows x64).
+Runtime license and notices: java/LICENSE, java/NOTICE and java/legal/ in this directory, or under tools/java/ in the installed app.
+Corresponding source archive provided with the installer: OpenJDK21U-jdk-sources_21.0.13.1_2.tar.gz
+Upstream source archive: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk-sources_21.0.13.1_2.tar.gz

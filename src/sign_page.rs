@@ -1,0 +1,431 @@
+use crate::{
+    BLUE, BORDER, MUTED, Page, Picker, SignerTools, action,
+    profiles::{Passwords, Profile},
+    section_title, signing,
+};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, rgb};
+use std::{path::PathBuf, sync::Arc};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub struct SignPage {
+    files: Vec<QueuedFile>,
+    pub output: Option<PathBuf>,
+    pub selected: Option<Uuid>,
+}
+
+struct QueuedFile {
+    path: PathBuf,
+    status: FileStatus,
+}
+
+enum FileStatus {
+    Pending,
+    Signing,
+    Signed(signing::SignedPackage),
+    Failed(String),
+}
+
+impl SignPage {
+    pub fn add_files(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !self.files.iter().any(|item| item.path == path) {
+                self.files.push(QueuedFile {
+                    path,
+                    status: FileStatus::Pending,
+                });
+            }
+        }
+    }
+}
+
+impl SignerTools {
+    fn active_profile(&self) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|profile| Some(profile.id) == self.signing.selected)
+            .or_else(|| (self.profiles.len() == 1).then(|| &self.profiles[0]))
+    }
+
+    pub(crate) fn sign_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.signing.files.is_empty() {
+            return;
+        }
+        let (Some(profile), Some(store)) = (self.active_profile().cloned(), self.store.as_ref())
+        else {
+            return;
+        };
+        let Some(output) = self.signing.output.clone() else {
+            self.choose(Picker::Output { sign_after: true }, window, cx);
+            return;
+        };
+        let keystore = store.file(profile.id);
+        let profile = Arc::new(profile);
+        let profile_id = profile.id;
+        let inputs: Vec<_> = self
+            .signing
+            .files
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        self.busy = Some("正在批量签名…");
+        self.notice = None;
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let passwords = executor
+                .spawn(async move {
+                    Passwords::load(profile_id)
+                        .map_err(|error| {
+                            format!("无法读取签名凭据。请使用「更新凭据」重新保存。\n{error}")
+                        })?
+                        .ok_or_else(|| {
+                            "此配置缺少签名凭据。请点击「更新凭据」，验证并保存后再签名。"
+                                .to_owned()
+                        })
+                })
+                .await;
+            let passwords = match passwords {
+                Ok(passwords) => Arc::new(passwords),
+                Err(error) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.busy = None;
+                        view.notice = Some((false, error));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            if this
+                .update(cx, |view, cx| {
+                    for item in &mut view.signing.files {
+                        item.status = FileStatus::Pending;
+                    }
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let count = inputs.len();
+            let mut successes = 0;
+            for (index, input) in inputs.into_iter().enumerate() {
+                if this
+                    .update(cx, |view, cx| {
+                        view.signing.files[index].status = FileStatus::Signing;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let (output, keystore, profile, passwords) = (
+                    output.clone(),
+                    keystore.clone(),
+                    profile.clone(),
+                    passwords.clone(),
+                );
+                let result = executor
+                    .spawn(async move {
+                        signing::sign_file(&input, &output, &keystore, &profile, &passwords)
+                    })
+                    .await;
+                let status = match result {
+                    Ok(package) => {
+                        successes += 1;
+                        FileStatus::Signed(package)
+                    }
+                    Err(error) => FileStatus::Failed(error.to_string()),
+                };
+                if this
+                    .update(cx, |view, cx| {
+                        view.signing.files[index].status = status;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.busy = None;
+                view.notice = Some((
+                    successes == count,
+                    format!("已处理 {count} 个文件，成功 {successes} 个。"),
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_sign(&self, cx: &Context<Self>) -> Div {
+        let busy = self.busy.is_some();
+        let active = self.active_profile().map(|item| item.id);
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(section_title(format!(
+                        "待签文件（{}）",
+                        self.signing.files.len()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.signing.files.len() > 1, |row| {
+                                row.child(action("clear-queue", "清空列表", false, busy).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        if view.busy.is_none() {
+                                            view.signing.files.clear();
+                                            view.notice = None;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            })
+                            .child(
+                                action(
+                                    "choose-packages",
+                                    "添加文件",
+                                    self.signing.files.is_empty(),
+                                    busy,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| view.choose(Picker::Sign, window, cx),
+                                )),
+                            ),
+                    ),
+            )
+            .when(self.signing.files.is_empty(), |view| {
+                view.child(
+                    div()
+                        .px_4()
+                        .py_5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(0xf3f7fc))
+                        .text_color(rgb(MUTED))
+                        .text_sm()
+                        .child("将 APK 或 AAB 拖到这里，也可以一次添加多个文件。"),
+                )
+            })
+            .when(!self.signing.files.is_empty(), |view| {
+                view.child(div().flex().flex_col().children(
+                    self.signing.files.iter().enumerate().map(|(index, item)| {
+                        let (status, color, detail) = match &item.status {
+                            FileStatus::Pending => ("待签名", MUTED, None),
+                            FileStatus::Signing => ("处理中…", BLUE, None),
+                            FileStatus::Signed(package) => (
+                                "签名成功",
+                                0x216a50,
+                                Some(package.idsig.as_ref().map_or_else(
+                                    || package.file.display().to_string(),
+                                    |idsig| {
+                                        format!("{}\n{}", package.file.display(), idsig.display())
+                                    },
+                                )),
+                            ),
+                            FileStatus::Failed(error) => {
+                                ("签名失败", 0xa52d35, Some(error.clone()))
+                            }
+                        };
+                        div()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_ellipsis_middle()
+                                                    .child(
+                                                        item.path
+                                                            .file_name()
+                                                            .unwrap()
+                                                            .to_string_lossy()
+                                                            .into_owned(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(MUTED))
+                                                    .text_ellipsis_middle()
+                                                    .child(
+                                                        item.path
+                                                            .parent()
+                                                            .unwrap()
+                                                            .display()
+                                                            .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_sm()
+                                            .text_color(rgb(color))
+                                            .child(status),
+                                    )
+                                    .child(
+                                        action(("remove-package", index), "移除", false, busy)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if view.busy.is_none() {
+                                                    view.signing.files.remove(index);
+                                                    view.notice = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .when_some(detail, |row, detail| {
+                                row.child(div().text_sm().text_color(rgb(MUTED)).child(detail))
+                            })
+                    }),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(section_title("签名配置"))
+                    .when_some(active, |row, id| {
+                        row.child(
+                            action("fix-signing-credentials", "更新凭据", false, busy).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.begin_credentials(id, window, cx)
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .when(self.profiles.is_empty(), |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("导入或新建密钥库后即可签名。"),
+                        )
+                        .child(action("go-to-keys", "前往签名管理", false, busy).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.page = Page::Keys;
+                                view.notice = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(self.profiles.iter().enumerate().map(|(index, profile)| {
+                        let id = profile.id;
+                        action(
+                            ("signing-profile", index),
+                            format!("{} ({})", profile.name, profile.alias),
+                            Some(id) == active,
+                            busy,
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.signing.selected != Some(id) {
+                                view.signing.selected = Some(id);
+                                view.notice = None;
+                                cx.notify();
+                            }
+                        }))
+                    })),
+            )
+            .when_some(self.active_profile(), |view, profile| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(format!("keyAlias  {}", profile.alias)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .pt_4()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section_title("输出目录"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .text_ellipsis_middle()
+                                    .child(self.signing.output.as_ref().map_or_else(
+                                        || "开始签名时选择".to_owned(),
+                                        |output| output.display().to_string(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        action(
+                            "choose-output",
+                            if self.signing.output.is_some() {
+                                "更改目录"
+                            } else {
+                                "选择目录"
+                            },
+                            false,
+                            busy,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.choose(Picker::Output { sign_after: false }, window, cx)
+                        })),
+                    )
+                    .child(
+                        action(
+                            "sign-batch",
+                            "开始签名",
+                            true,
+                            busy || active.is_none() || self.signing.files.is_empty(),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.sign_batch(window, cx))),
+                    ),
+            )
+    }
+}

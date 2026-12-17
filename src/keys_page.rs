@@ -3,6 +3,7 @@ use crate::{
     profiles::{CERTIFICATE_FIELDS, KeystoreFormat, NewKeystore, Passwords, Profile, Profiles},
     section_title,
     signing::ApkSchemes,
+    verification,
 };
 use gpui::{
     Context, Div, Entity, Focusable, FontWeight, PromptButton, PromptLevel, Window, div,
@@ -577,8 +578,19 @@ impl SignerTools {
                 )
                 .child(
                     div()
-                        .text_color(rgb(MUTED))
-                        .child(format!("keyAlias  {}", profile.alias)),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(format!("keyAlias  {}", profile.alias)),
+                        )
+                        .child(self.copy_action(
+                            format!("profile-alias-{id}"),
+                            profile.alias.clone(),
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -641,19 +653,63 @@ impl SignerTools {
                         ),
                 )
                 .when(self.keys.details == Some(id), |view| {
-                    view.when_some(self.store.as_ref(), |view, store| {
+                    let groups = verification::parse_keytool_groups(&profile.certificate);
+                    let format = self.digest_format();
+                    let all_text = verification::format_groups(&groups, &profile.certificate, format);
+                    let has_digest = groups
+                        .iter()
+                        .any(|group| group.rows.iter().any(|row| row.digest));
+                    let path = self
+                        .store
+                        .as_ref()
+                        .map(|store| store.file(id).display().to_string());
+                    view.when_some(path, |view, path| {
                         view.child(
                             div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(store.file(id).display().to_string()),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .whitespace_normal()
+                                        .child(path.clone()),
+                                )
+                                .child(self.copy_action_named(
+                                    format!("certificate-path-{id}"),
+                                    "复制路径",
+                                    path,
+                                    cx,
+                                )),
                         )
                     })
                     .child(
                         div()
-                            .text_sm()
-                            .child(profile.certificate.replace("Alias name:", "keyAlias:")),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(if has_digest {
+                                self.render_digest_options(cx)
+                            } else {
+                                div()
+                            })
+                            .child(self.copy_action_named(
+                                format!("certificate-all-{id}"),
+                                "复制全部",
+                                all_text,
+                                cx,
+                            )),
                     )
+                    .child(self.render_detail_groups(
+                        &format!("certificate-{id}"),
+                        &groups,
+                        cx,
+                    ))
                 })
         }))
     }
@@ -685,13 +741,30 @@ impl SignerTools {
                 aliases,
             } => {
                 let chosen = alias.clone();
+                let import_path = file.display().to_string();
                 panel
                     .child(section_title("导入密钥库"))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(file.display().to_string()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .whitespace_normal()
+                                    .child(import_path.clone()),
+                            )
+                            .child(self.copy_action_named(
+                                "import-keystore-path",
+                                "复制路径",
+                                import_path,
+                                cx,
+                            )),
                     )
                     .child(field("storePassword", &credentials.store, true, busy))
                     .child(

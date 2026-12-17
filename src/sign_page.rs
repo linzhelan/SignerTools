@@ -224,21 +224,18 @@ impl SignerTools {
             .when(!self.signing.files.is_empty(), |view| {
                 view.child(div().flex().flex_col().children(
                     self.signing.files.iter().enumerate().map(|(index, item)| {
-                        let (status, color, detail) = match &item.status {
-                            FileStatus::Pending => ("待签名", MUTED, None),
-                            FileStatus::Signing => ("处理中…", BLUE, None),
-                            FileStatus::Signed(package) => (
-                                "签名成功",
-                                0x216a50,
-                                Some(package.idsig.as_ref().map_or_else(
-                                    || package.file.display().to_string(),
-                                    |idsig| {
-                                        format!("{}\n{}", package.file.display(), idsig.display())
-                                    },
-                                )),
-                            ),
+                        let (status, color, details) = match &item.status {
+                            FileStatus::Pending => ("待签名", MUTED, Vec::new()),
+                            FileStatus::Signing => ("处理中…", BLUE, Vec::new()),
+                            FileStatus::Signed(package) => {
+                                let mut details = vec![package.file.display().to_string()];
+                                if let Some(idsig) = &package.idsig {
+                                    details.push(idsig.display().to_string());
+                                }
+                                ("签名成功", 0x216a50, details)
+                            }
                             FileStatus::Failed(error) => {
-                                ("签名失败", 0xa52d35, Some(error.clone()))
+                                ("签名失败", 0xa52d35, vec![error.clone()])
                             }
                         };
                         div()
@@ -290,6 +287,11 @@ impl SignerTools {
                                             .text_color(rgb(color))
                                             .child(status),
                                     )
+                                    .child(self.copy_action(
+                                        format!("package-path-{index}"),
+                                        item.path.display().to_string(),
+                                        cx,
+                                    ))
                                     .child(
                                         action(("remove-package", index), "移除", false, busy)
                                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -301,9 +303,30 @@ impl SignerTools {
                                             })),
                                     ),
                             )
-                            .when_some(detail, |row, detail| {
-                                row.child(div().text_sm().text_color(rgb(MUTED)).child(detail))
-                            })
+                            .children(details.into_iter().enumerate().map(
+                                |(line_index, line)| {
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_sm()
+                                                .text_color(rgb(MUTED))
+                                                .whitespace_normal()
+                                                .child(line.clone()),
+                                        )
+                                        .child(self.copy_action(
+                                            format!("package-detail-{index}-{line_index}"),
+                                            line,
+                                            cx,
+                                        ))
+                                },
+                            ))
                     }),
                 ))
             })
@@ -370,9 +393,20 @@ impl SignerTools {
             .when_some(self.active_profile(), |view, profile| {
                 view.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child(format!("keyAlias  {}", profile.alias)),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(format!("keyAlias  {}", profile.alias)),
+                        )
+                        .child(self.copy_action(
+                            format!("signing-alias-{}", profile.id),
+                            profile.alias.clone(),
+                            cx,
+                        )),
                 )
             })
             .child(
@@ -402,6 +436,14 @@ impl SignerTools {
                                     )),
                             ),
                     )
+                    .when_some(self.signing.output.as_ref(), |row, output| {
+                        row.child(self.copy_action_named(
+                            "output-directory",
+                            "复制路径",
+                            output.display().to_string(),
+                            cx,
+                        ))
+                    })
                     .child(
                         action(
                             "choose-output",

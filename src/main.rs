@@ -10,24 +10,32 @@ mod signing;
 mod verification;
 
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, Focusable, FontWeight, PathPromptOptions,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight,
+    PathPromptOptions, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Root, Theme,
+    checkbox::Checkbox,
     input::{Input, InputState},
 };
 use keys_page::KeysPage;
 use profiles::{Profile, Profiles};
 use sign_page::SignPage;
-use std::{fmt::Display, path::PathBuf};
-use verification::{PackageKind, Verification};
+use std::{fmt::Display, path::PathBuf, time::Duration};
+use verification::{
+    DetailGroup, DigestFormat, PackageKind, SignerWarning, Verification, WarningLevel,
+};
 
 const INK: u32 = 0x16304d;
 const MUTED: u32 = 0x526782;
 const BORDER: u32 = 0xdce7f5;
 const BLUE: u32 = 0x215ac5;
 const SELECTED: u32 = 0xe4eeff;
+const SUCCESS: u32 = 0x216a50;
+const WARNING_BG: u32 = 0xfdf6e4;
+const WARNING_BORDER: u32 = 0xf0d8a8;
+const WARNING_TEXT: u32 = 0x8a5a00;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY_URL: &str = "https://github.com/linzhelan/SignerTools";
@@ -77,6 +85,10 @@ struct SignerTools {
     keys: KeysPage,
     verification: Option<Verification>,
     keystore: Option<KeystoreInspect>,
+    uppercase: bool,
+    colon: bool,
+    warnings_open: bool,
+    copied_key: Option<String>,
 }
 
 impl SignerTools {
@@ -97,6 +109,10 @@ impl SignerTools {
             keys: KeysPage::default(),
             verification: None,
             keystore: None,
+            uppercase: false,
+            colon: false,
+            warnings_open: false,
+            copied_key: None,
         }
     }
 
@@ -210,6 +226,8 @@ impl SignerTools {
     }
 
     fn verify_package(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.warnings_open = false;
+        self.copied_key = None;
         // 密钥库需要 storePassword，先进入密码输入状态。
         if PackageKind::from_path(&path).is_some_and(|kind| kind.is_keystore()) {
             self.verification = None;
@@ -250,11 +268,9 @@ impl SignerTools {
             },
             move |view, details| {
                 view.keystore = None;
-                view.verification = Some(Verification {
-                    file,
-                    status: "密钥库条目",
-                    details,
-                });
+                view.verification = Some(Verification::keystore(file, details));
+                view.warnings_open = false;
+                view.copied_key = None;
             },
         );
     }
@@ -349,7 +365,25 @@ impl Render for SignerTools {
                                 .bg(rgb(if *ok { 0xeaf6f2 } else { 0xfdf0f1 }))
                                 .text_sm()
                                 .text_color(rgb(if *ok { 0x216a50 } else { 0xa52d35 }))
-                                .child(message.clone()),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .whitespace_normal()
+                                                .child(message.clone()),
+                                        )
+                                        .child(self.copy_action(
+                                            "notice-message",
+                                            message.clone(),
+                                            cx,
+                                        )),
+                                ),
                         )
                     }),
             )
@@ -447,6 +481,305 @@ fn section_title(label: impl Into<gpui::SharedString>) -> gpui::Div {
 }
 
 impl SignerTools {
+    pub(crate) fn digest_format(&self) -> DigestFormat {
+        DigestFormat {
+            uppercase: self.uppercase,
+            colon: self.colon,
+        }
+    }
+
+    fn copy_text(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+        if value.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.copied_key = Some(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1600)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_key.as_deref() == Some(id.as_str()) {
+                    view.copied_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_action(
+        &self,
+        id: impl Into<String>,
+        value: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.copy_action_named(id, "复制", value, cx)
+    }
+
+    pub(crate) fn copy_action_named(
+        &self,
+        id: impl Into<String>,
+        label: &'static str,
+        value: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
+        let value = value.into();
+        let copied = self.copied_key.as_deref() == Some(id.as_str());
+        div()
+            .id(SharedString::from(format!("copy-{id}")))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .px_1()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(rgb(if copied { SUCCESS } else { BLUE }))
+            .hover(|style| style.bg(rgb(0xeaf1ff)))
+            .child(if copied { "已复制" } else { label })
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.copy_text(id.clone(), value.clone(), cx)
+            }))
+    }
+
+    pub(crate) fn render_digest_options(&self, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                Checkbox::new("digest-uppercase")
+                    .label("大写")
+                    .checked(self.uppercase)
+                    .on_click(cx.listener(|view, checked, _, cx| {
+                        view.uppercase = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Checkbox::new("digest-colon")
+                    .label("添加 : 号")
+                    .checked(self.colon)
+                    .on_click(cx.listener(|view, checked, _, cx| {
+                        view.colon = *checked;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(crate) fn render_detail_groups(
+        &self,
+        key: &str,
+        groups: &[DetailGroup],
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let format = self.digest_format();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(groups.iter().enumerate().map(|(group_index, group)| {
+                let mut rows = div().flex().flex_col().px_3().py_1();
+                for (row_index, item) in group.rows.iter().enumerate() {
+                    let shown = if item.digest {
+                        format.apply(&item.value)
+                    } else {
+                        item.value.clone()
+                    };
+                    let copy_id = format!("{key}-{group_index}-{row_index}");
+                    rows = rows.child(
+                        div()
+                            .py_2()
+                            .when(row_index > 0, |row| {
+                                row.border_t_1().border_color(rgb(BORDER))
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .when(item.label.is_empty(), |header| header.justify_end())
+                                    .when(!item.label.is_empty(), |header| {
+                                        header.child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(MUTED))
+                                                .child(item.label.clone()),
+                                        )
+                                    })
+                                    .child(self.copy_action(copy_id, shown.clone(), cx)),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(px(14.0))
+                                    .when(item.digest, |value| {
+                                        value.when(cfg!(windows), |value| {
+                                            value.font_family("Consolas")
+                                        })
+                                    })
+                                    .child(shown),
+                            ),
+                    );
+                }
+                if let Some(extra) = &group.extra {
+                    let copy_id = format!("{key}-{group_index}-extra");
+                    let raw_output = group.title.is_none() && group.rows.is_empty();
+                    let extra_label = if raw_output { "原始输出" } else { "扩展信息" };
+                    rows = rows.child(
+                        div()
+                            .py_2()
+                            .when(!group.rows.is_empty(), |section| {
+                                section.border_t_1().border_color(rgb(BORDER))
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(MUTED))
+                                            .child(extra_label),
+                                    )
+                                    .child(self.copy_action(copy_id, extra.clone(), cx)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{key}-extra-{group_index}")))
+                                    .max_h(px(180.0))
+                                    .overflow_y_scroll()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(MUTED))
+                                    .when(cfg!(windows), |value| value.font_family("Consolas"))
+                                    .children(
+                                        extra
+                                            .lines()
+                                            .filter(|line| !line.trim().is_empty())
+                                            .map(|line| {
+                                                div().whitespace_nowrap().child(line.trim().to_owned())
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                let mut card = div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .overflow_hidden();
+                if let Some(title) = &group.title {
+                    card = card.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(0xf3f7fc))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(14.0))
+                            .child(title.clone()),
+                    );
+                }
+                card.child(rows)
+            }))
+    }
+
+    pub(crate) fn render_warnings(
+        &self,
+        warnings: &[SignerWarning],
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let open = self.warnings_open;
+        let mut card = div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(WARNING_BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("verification-warnings-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(WARNING_BG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xf9edd4)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.warnings_open = !view.warnings_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(WARNING_TEXT))
+                            .child(format!("警告信息（{} 条）", warnings.len())),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(WARNING_TEXT))
+                            .child(if open { "收起" } else { "展开" }),
+                    ),
+            );
+        if open {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(WARNING_BORDER))
+                    .bg(gpui::white())
+                    .children(warnings.iter().enumerate().map(|(index, warning)| {
+                        let (level, color) = match warning.level {
+                            WarningLevel::Error => ("错误", 0xa52d35),
+                            WarningLevel::Warning => ("警告", WARNING_TEXT),
+                        };
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(color))
+                                    .child(level),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .whitespace_normal()
+                                    .text_size(px(13.0))
+                                    .child(warning.message.clone()),
+                            )
+                            .child(self.copy_action(
+                                format!("verification-warning-{index}"),
+                                warning.message.clone(),
+                                cx,
+                            ))
+                    })),
+            );
+        }
+        card
+    }
+
     fn render_verify(&self, cx: &Context<Self>) -> gpui::Div {
         let busy = self.busy.is_some();
         div()
@@ -480,6 +813,8 @@ impl SignerTools {
                                 view.verification = None;
                                 view.keystore = None;
                                 view.notice = None;
+                                view.warnings_open = false;
+                                view.copied_key = None;
                                 cx.notify();
                             })),
                         )
@@ -526,6 +861,7 @@ impl SignerTools {
             })
             .when_some(self.keystore.as_ref(), |view, inspect| {
                 let password = inspect.password.clone();
+                let path = inspect.path.display().to_string();
                 view.child(
                     div()
                         .flex()
@@ -541,9 +877,25 @@ impl SignerTools {
                         )
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(inspect.path.display().to_string()),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .whitespace_normal()
+                                        .child(path.clone()),
+                                )
+                                .child(self.copy_action_named(
+                                    "keystore-inspect-path",
+                                    "复制路径",
+                                    path,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -570,19 +922,76 @@ impl SignerTools {
                         ),
                 )
             })
-            .when_some(self.verification.as_ref(), |view, result| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .pt_4()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(result.status))
-                        .child(div().text_color(rgb(MUTED)).child(result.file.clone()))
-                        .child(div().text_size(px(13.0)).child(result.details.clone())),
-                )
+            .when_some(self.verification.as_ref(), |_, result| {
+                let all_text = result.formatted_text(self.digest_format());
+                let has_digest = result.has_digest();
+                let mut block = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .pt_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(18.0))
+                                    .child(result.status),
+                            )
+                            .child(self.copy_action(
+                                "verification-status",
+                                result.status.to_owned(),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_color(rgb(MUTED))
+                                    .whitespace_normal()
+                                    .child(result.file.clone()),
+                            )
+                            .child(self.copy_action_named(
+                                "verification-file",
+                                "复制路径",
+                                result.file.clone(),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(if has_digest {
+                                self.render_digest_options(cx)
+                            } else {
+                                div()
+                            })
+                            .child(self.copy_action_named(
+                                "verification-all",
+                                "复制全部",
+                                all_text,
+                                cx,
+                            )),
+                    );
+                if !result.warnings.is_empty() {
+                    block = block.child(self.render_warnings(&result.warnings, cx));
+                }
+                block.child(self.render_detail_groups("verification", &result.groups, cx))
             })
     }
 
@@ -625,15 +1034,27 @@ impl SignerTools {
                     .child(section_title("开源地址"))
                     .child(
                         div()
-                            .id("repository-link")
-                            .text_sm()
-                            .text_color(rgb(BLUE))
-                            .cursor_pointer()
-                            .hover(|style| style.underline())
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.open_url(REPOSITORY_URL);
-                            }))
-                            .child(REPOSITORY_URL),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("repository-link")
+                                    .text_sm()
+                                    .text_color(rgb(BLUE))
+                                    .cursor_pointer()
+                                    .hover(|style| style.underline())
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(REPOSITORY_URL);
+                                    }))
+                                    .child(REPOSITORY_URL),
+                            )
+                            .child(self.copy_action_named(
+                                "copy-repository-url",
+                                "复制链接",
+                                REPOSITORY_URL,
+                                cx,
+                            )),
                     )
                     .child(
                         div()

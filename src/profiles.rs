@@ -1,3 +1,4 @@
+use crate::language::tr;
 use crate::{
     signing::ApkSchemes,
     verification::{Tools, checked_output},
@@ -14,14 +15,17 @@ use uuid::Uuid;
 const CREDENTIAL_SERVICE: &str = "SignerTools.android-signing";
 pub const STORE_PASSWORD: &str = "SIGNERTOOLS_STORE_PASSWORD";
 pub const KEY_PASSWORD: &str = "SIGNERTOOLS_KEY_PASSWORD";
-pub const CERTIFICATE_FIELDS: [(&str, &str); 6] = [
-    ("CN", "姓名或通用名称"),
-    ("OU", "组织单位"),
-    ("O", "组织"),
-    ("L", "城市"),
-    ("ST", "省份或州"),
-    ("C", "国家或地区代码"),
-];
+
+pub fn certificate_fields() -> [(&'static str, &'static str); 6] {
+    [
+        ("CN", tr("姓名或通用名称", "Name or common name")),
+        ("OU", tr("组织单位", "Organizational unit")),
+        ("O", tr("组织", "Organization")),
+        ("L", tr("城市", "City")),
+        ("ST", tr("省份或州", "State or province")),
+        ("C", tr("国家或地区代码", "Country or region code")),
+    ]
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -153,10 +157,16 @@ impl Profiles {
 
     pub fn aliases(file: &Path, password: &str) -> io::Result<Vec<String>> {
         if password.is_empty() {
-            return Err(io::Error::other("请填写 storePassword。"));
+            return Err(io::Error::other(tr(
+                "请填写 storePassword。",
+                "Enter the keystore password.",
+            )));
         }
         let listing = list_entries(file, password, None).map_err(|error| {
-            io::Error::other(format!("请检查密钥库文件和 storePassword。\n{error}"))
+            io::Error::other(tr_format!(
+                "请检查密钥库文件和 storePassword。\n{error}",
+                "Check the keystore file and password.\n{error}"
+            ))
         })?;
         let mut aliases = Vec::new();
         let mut current = None;
@@ -171,7 +181,10 @@ impl Profiles {
             }
         }
         if aliases.is_empty() {
-            return Err(io::Error::other("密钥库没有可用于签名的私钥条目。"));
+            return Err(io::Error::other(tr(
+                "密钥库没有可用于签名的私钥条目。",
+                "This keystore has no private keys for signing.",
+            )));
         }
         Ok(aliases)
     }
@@ -217,23 +230,33 @@ impl Profiles {
             mut subject,
         } = options;
         if name.is_empty() {
-            return Err(io::Error::other("请填写配置名称。"));
+            return Err(io::Error::other(tr(
+                "请填写配置名称。",
+                "Enter a profile name.",
+            )));
         }
         check_required(&alias, &passwords)?;
         if passwords.store.chars().count() < 6 || passwords.key.chars().count() < 6 {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
                 "storePassword 和 keyPassword 至少需要 6 个字符。",
-            ));
+                "Both passwords must be at least 6 characters long.",
+            )));
         }
         if format == KeystoreFormat::Pkcs12 && passwords.store != passwords.key {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
                 "创建 PKCS#12 时，keyPassword 必须与 storePassword 一致。",
-            ));
+                "PKCS#12 requires the same password for the key and keystore.",
+            )));
         }
         let days = years
             .checked_mul(365)
             .filter(|days| *days > 0 && *days <= i32::MAX as u32)
-            .ok_or_else(|| io::Error::other("请输入有效的证书年限。"))?;
+            .ok_or_else(|| {
+                io::Error::other(tr(
+                    "请输入有效的证书年限。",
+                    "Enter a valid certificate lifetime in years.",
+                ))
+            })?;
         if subject[0].is_empty() {
             subject[0] = name.clone();
         }
@@ -241,12 +264,13 @@ impl Profiles {
         if !country.is_empty()
             && (country.len() != 2 || !country.bytes().all(|value| value.is_ascii_alphabetic()))
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
                 "国家或地区代码须为两个英文字母，例如 CN。",
-            ));
+                "Use a two-letter country or region code, such as US.",
+            )));
         }
         country.make_ascii_uppercase();
-        let subject = CERTIFICATE_FIELDS
+        let subject = certificate_fields()
             .iter()
             .zip(subject)
             .filter(|(_, value)| !value.is_empty())
@@ -302,7 +326,10 @@ impl Profiles {
 
     fn save_credentials(&self, profile: &Profile, passwords: &Passwords) -> io::Result<()> {
         passwords.save(profile.id).map_err(|error| {
-            io::Error::other(format!("无法保存 storePassword 和 keyPassword：{error}"))
+            io::Error::other(tr_format!(
+                "无法保存 storePassword 和 keyPassword：{error}",
+                "Could not save the passwords: {error}"
+            ))
         })
     }
 
@@ -334,12 +361,16 @@ impl Profiles {
 
 fn check_required(alias: &str, passwords: &Passwords) -> io::Result<()> {
     if passwords.store.is_empty() || passwords.key.is_empty() || alias.trim().is_empty() {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "请填写 storePassword、keyAlias 和 keyPassword。",
-        ));
+            "Enter the keystore password, key alias and key password.",
+        )));
     }
     if alias.starts_with('-') {
-        return Err(io::Error::other("keyAlias 不能以连字符开头。"));
+        return Err(io::Error::other(tr(
+            "keyAlias 不能以连字符开头。",
+            "The key alias cannot start with a hyphen.",
+        )));
     }
     Ok(())
 }
@@ -347,13 +378,19 @@ fn check_required(alias: &str, passwords: &Passwords) -> io::Result<()> {
 fn validate_credentials(file: &Path, alias: &str, passwords: &Passwords) -> io::Result<String> {
     check_required(alias, passwords)?;
     let certificate = list_entries(file, &passwords.store, Some(alias)).map_err(|error| {
-        io::Error::other(format!("请检查 storePassword 和 keyAlias。\n{error}"))
+        io::Error::other(tr_format!(
+            "请检查 storePassword 和 keyAlias。\n{error}",
+            "Check the keystore password and key alias.\n{error}"
+        ))
     })?;
     if !certificate
         .lines()
         .any(|line| line == "Entry type: PrivateKeyEntry")
     {
-        return Err(io::Error::other("此 keyAlias 对应的条目没有签名私钥。"));
+        return Err(io::Error::other(tr(
+            "此 keyAlias 对应的条目没有签名私钥。",
+            "This alias has no private key for signing.",
+        )));
     }
     let staged = tempfile::tempdir()?;
     let probe = staged.path().join("probe.zip");
@@ -377,7 +414,12 @@ fn validate_credentials(file: &Path, alias: &str, passwords: &Passwords) -> io::
             .env(STORE_PASSWORD, &passwords.store)
             .env(KEY_PASSWORD, &passwords.key),
     )
-    .map_err(|error| io::Error::other(format!("无法使用此 keyPassword 签名。\n{error}")))?;
+    .map_err(|error| {
+        io::Error::other(tr_format!(
+            "无法使用此 keyPassword 签名。\n{error}",
+            "Could not sign with this key password.\n{error}"
+        ))
+    })?;
     Ok(certificate)
 }
 

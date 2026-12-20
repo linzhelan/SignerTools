@@ -1,3 +1,4 @@
+use crate::language::tr;
 use crate::{
     BLUE, BORDER, MUTED, Page, Picker, SignerTools, action,
     profiles::{Passwords, Profile},
@@ -68,7 +69,7 @@ impl SignerTools {
             .iter()
             .map(|item| item.path.clone())
             .collect();
-        self.busy = Some("正在批量签名…");
+        self.busy = Some(tr("正在批量签名…", "Signing files…"));
         self.notice = None;
         cx.notify();
 
@@ -78,10 +79,16 @@ impl SignerTools {
                 .spawn(async move {
                     Passwords::load(profile_id)
                         .map_err(|error| {
-                            format!("无法读取签名凭据。请使用「更新凭据」重新保存。\n{error}")
+                            tr_format!(
+                                "无法读取签名凭据。请使用「更新凭据」重新保存。\n{error}",
+                                "Could not read the signing credentials. Use Update credentials to save them again.\n{error}",
+                            )
                         })?
                         .ok_or_else(|| {
-                            "此配置缺少签名凭据。请点击「更新凭据」，验证并保存后再签名。"
+                            tr(
+                                "此配置缺少签名凭据。请点击「更新凭据」，验证并保存后再签名。",
+                                "This profile has no saved credentials. Select Update credentials to verify and save them before signing.",
+                            )
                                 .to_owned()
                         })
                 })
@@ -153,7 +160,7 @@ impl SignerTools {
                 view.busy = None;
                 view.notice = Some((
                     successes == count,
-                    format!("已处理 {count} 个文件，成功 {successes} 个。"),
+                    tr_format!("已处理 {count} 个文件，成功 {successes} 个。", "Successfully signed {successes} of {count}."),
                 ));
                 cx.notify();
             });
@@ -174,8 +181,9 @@ impl SignerTools {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(section_title(format!(
+                    .child(section_title(tr_format!(
                         "待签文件（{}）",
+                        "Files to sign ({})",
                         self.signing.files.len()
                     )))
                     .child(
@@ -184,20 +192,28 @@ impl SignerTools {
                             .items_center()
                             .gap_2()
                             .when(self.signing.files.len() > 1, |row| {
-                                row.child(action("clear-queue", "清空列表", false, busy).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        if view.busy.is_none() {
-                                            view.signing.files.clear();
-                                            view.notice = None;
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
+                                row.child(
+                                    action(
+                                        "clear-queue",
+                                        tr("清空列表", "Clear list"),
+                                        false,
+                                        busy,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            if view.busy.is_none() {
+                                                view.signing.files.clear();
+                                                view.notice = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
                             })
                             .child(
                                 action(
                                     "choose-packages",
-                                    "添加文件",
+                                    tr("添加文件", "Add files"),
                                     self.signing.files.is_empty(),
                                     busy,
                                 )
@@ -218,24 +234,27 @@ impl SignerTools {
                         .bg(rgb(0xf3f7fc))
                         .text_color(rgb(MUTED))
                         .text_sm()
-                        .child("将 APK 或 AAB 拖到这里，也可以一次添加多个文件。"),
+                        .child(tr(
+                            "将 APK 或 AAB 拖到这里，也可以一次添加多个文件。",
+                            "Drop one or more APK or AAB files here.",
+                        )),
                 )
             })
             .when(!self.signing.files.is_empty(), |view| {
                 view.child(div().flex().flex_col().children(
                     self.signing.files.iter().enumerate().map(|(index, item)| {
                         let (status, color, details) = match &item.status {
-                            FileStatus::Pending => ("待签名", MUTED, Vec::new()),
-                            FileStatus::Signing => ("处理中…", BLUE, Vec::new()),
+                            FileStatus::Pending => (tr("待签名", "Pending"), MUTED, Vec::new()),
+                            FileStatus::Signing => (tr("处理中…", "Signing…"), BLUE, Vec::new()),
                             FileStatus::Signed(package) => {
                                 let mut details = vec![package.file.display().to_string()];
                                 if let Some(idsig) = &package.idsig {
                                     details.push(idsig.display().to_string());
                                 }
-                                ("签名成功", 0x216a50, details)
+                                (tr("签名成功", "Signed"), 0x216a50, details)
                             }
                             FileStatus::Failed(error) => {
-                                ("签名失败", 0xa52d35, vec![error.clone()])
+                                (tr("签名失败", "Failed"), 0xa52d35, vec![error.clone()])
                             }
                         };
                         div()
@@ -293,40 +312,45 @@ impl SignerTools {
                                         cx,
                                     ))
                                     .child(
-                                        action(("remove-package", index), "移除", false, busy)
-                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                        action(
+                                            ("remove-package", index),
+                                            tr("移除", "Remove"),
+                                            false,
+                                            busy,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
                                                 if view.busy.is_none() {
                                                     view.signing.files.remove(index);
                                                     view.notice = None;
                                                     cx.notify();
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
-                            .children(details.into_iter().enumerate().map(
-                                |(line_index, line)| {
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap_2()
-                                        .pt_1()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .text_sm()
-                                                .text_color(rgb(MUTED))
-                                                .whitespace_normal()
-                                                .child(line.clone()),
-                                        )
-                                        .child(self.copy_action(
-                                            format!("package-detail-{index}-{line_index}"),
-                                            line,
-                                            cx,
-                                        ))
-                                },
-                            ))
+                            .children(details.into_iter().enumerate().map(|(line_index, line)| {
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_sm()
+                                            .text_color(rgb(MUTED))
+                                            .whitespace_normal()
+                                            .child(line.clone()),
+                                    )
+                                    .child(self.copy_action(
+                                        format!("package-detail-{index}-{line_index}"),
+                                        line,
+                                        cx,
+                                    ))
+                            }))
                     }),
                 ))
             })
@@ -336,14 +360,18 @@ impl SignerTools {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(section_title("签名配置"))
+                    .child(section_title(tr("签名配置", "Signing profile")))
                     .when_some(active, |row, id| {
                         row.child(
-                            action("fix-signing-credentials", "更新凭据", false, busy).on_click(
-                                cx.listener(move |view, _, window, cx| {
-                                    view.begin_credentials(id, window, cx)
-                                }),
-                            ),
+                            action(
+                                "fix-signing-credentials",
+                                tr("更新凭据", "Update credentials"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| view.begin_credentials(id, window, cx),
+                            )),
                         )
                     }),
             )
@@ -353,19 +381,23 @@ impl SignerTools {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(tr(
+                            "导入或新建密钥库后即可签名。",
+                            "Import or create a keystore to start signing.",
+                        )))
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child("导入或新建密钥库后即可签名。"),
-                        )
-                        .child(action("go-to-keys", "前往签名管理", false, busy).on_click(
-                            cx.listener(|view, _, _, cx| {
+                            action(
+                                "go-to-keys",
+                                tr("前往签名管理", "Manage profiles"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
                                 view.page = Page::Keys;
                                 view.notice = None;
                                 cx.notify();
-                            }),
-                        )),
+                            })),
+                        ),
                 )
             })
             .child(
@@ -396,12 +428,11 @@ impl SignerTools {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!("keyAlias  {}", profile.alias)),
-                        )
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(tr_format!(
+                            "keyAlias  {}",
+                            "Key alias  {}",
+                            profile.alias
+                        )))
                         .child(self.copy_action(
                             format!("signing-alias-{}", profile.id),
                             profile.alias.clone(),
@@ -424,14 +455,17 @@ impl SignerTools {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(section_title("输出目录"))
+                            .child(section_title(tr("输出目录", "Output folder")))
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .text_ellipsis_middle()
                                     .child(self.signing.output.as_ref().map_or_else(
-                                        || "开始签名时选择".to_owned(),
+                                        || {
+                                            tr("开始签名时选择", "Choose when signing starts")
+                                                .to_owned()
+                                        },
                                         |output| output.display().to_string(),
                                     )),
                             ),
@@ -439,7 +473,7 @@ impl SignerTools {
                     .when_some(self.signing.output.as_ref(), |row, output| {
                         row.child(self.copy_action_named(
                             "output-directory",
-                            "复制路径",
+                            tr("复制路径", "Copy path"),
                             output.display().to_string(),
                             cx,
                         ))
@@ -448,9 +482,9 @@ impl SignerTools {
                         action(
                             "choose-output",
                             if self.signing.output.is_some() {
-                                "更改目录"
+                                tr("更改目录", "Change folder")
                             } else {
-                                "选择目录"
+                                tr("选择目录", "Choose folder")
                             },
                             false,
                             busy,
@@ -462,7 +496,7 @@ impl SignerTools {
                     .child(
                         action(
                             "sign-batch",
-                            "开始签名",
+                            tr("开始签名", "Start signing"),
                             true,
                             busy || active.is_none() || self.signing.files.is_empty(),
                         )

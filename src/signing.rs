@@ -1,3 +1,4 @@
+use crate::language::tr;
 use crate::{
     profiles::{KEY_PASSWORD, Passwords, Profile, STORE_PASSWORD},
     verification::{PackageKind, Tools, checked_output, idsig_path},
@@ -37,10 +38,16 @@ impl ApkSchemes {
 
     pub fn validate(self) -> io::Result<()> {
         if self.v4 && !(self.v2 || self.v3) {
-            return Err(io::Error::other("启用 v4 时，请同时启用 v2 或 v3。"));
+            return Err(io::Error::other(tr(
+                "启用 v4 时，请同时启用 v2 或 v3。",
+                "Enable v2 or v3 to use v4.",
+            )));
         }
         if !(self.v1 || self.v2 || self.v3) {
-            return Err(io::Error::other("请至少启用一种 APK 签名模式。"));
+            return Err(io::Error::other(tr(
+                "请至少启用一种 APK 签名模式。",
+                "Select at least one APK signing scheme.",
+            )));
         }
         Ok(())
     }
@@ -58,10 +65,17 @@ pub fn sign_file(
     profile: &Profile,
     passwords: &Passwords,
 ) -> io::Result<SignedPackage> {
-    let kind = PackageKind::from_path(input)
-        .ok_or_else(|| io::Error::other("请选择 .apk 或 .aab 文件。"))?;
+    let kind = PackageKind::from_path(input).ok_or_else(|| {
+        io::Error::other(tr(
+            "请选择 .apk 或 .aab 文件。",
+            "Choose an .apk or .aab file.",
+        ))
+    })?;
     if kind.is_keystore() {
-        return Err(io::Error::other("密钥库无法签名，请选择 .apk 或 .aab 文件。"));
+        return Err(io::Error::other(tr(
+            "密钥库无法签名，请选择 .apk 或 .aab 文件。",
+            "Choose an .apk or .aab file. A keystore cannot be signed.",
+        )));
     }
     let is_apk = matches!(kind, PackageKind::Apk);
     let tools = Tools::locate()?;
@@ -114,7 +128,10 @@ pub fn sign_file(
             )?;
             let (valid, details) = tools.verify_apk(&output)?;
             if !valid {
-                return Err(io::Error::other(format!("自动验签失败：{details}")));
+                return Err(io::Error::other(tr_format!(
+                    "自动验签失败：{details}",
+                    "Verification after signing failed: {details}"
+                )));
             }
         }
         PackageKind::Aab => {
@@ -153,7 +170,10 @@ pub fn sign_file(
                     .env(STORE_PASSWORD, &passwords.store),
             )?;
             if !verdict.lines().any(|line| line.trim() == "jar verified.") {
-                return Err(io::Error::other(format!("自动验签失败：{verdict}")));
+                return Err(io::Error::other(tr_format!(
+                    "自动验签失败：{verdict}",
+                    "Verification after signing failed: {verdict}"
+                )));
             }
         }
         PackageKind::Keystore => unreachable!("keystore is rejected above"),

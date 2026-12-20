@@ -1,3 +1,4 @@
+use crate::language::tr;
 use std::{
     env, io,
     path::{Path, PathBuf},
@@ -114,92 +115,104 @@ impl DetailGroup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    ApkVerified,
+    AabVerified,
+    AabWarnings,
+    Failed,
+    Unsigned,
+    Unavailable,
+    Keystore,
+}
+
 #[derive(Clone, Debug)]
 pub struct Verification {
     pub file: String,
-    pub status: &'static str,
-    /// 工具输出的原始文本，解析失败时作为兜底展示。
-    pub details: String,
+    status: Status,
+    details: String,
+    certificate: String,
     pub warnings: Vec<SignerWarning>,
     pub groups: Vec<DetailGroup>,
 }
 
 impl Verification {
-    fn raw(file: String, status: &'static str, details: String) -> Self {
-        Self {
+    pub fn status(&self) -> &'static str {
+        match self.status {
+            Status::ApkVerified | Status::AabVerified => tr("验签通过", "Signature verified"),
+            Status::AabWarnings => tr(
+                "签名完整，存在签名者警告",
+                "Signature verified with signer warnings",
+            ),
+            Status::Failed => tr("验签失败", "Verification failed"),
+            Status::Unsigned => tr("文件未签名", "File is unsigned"),
+            Status::Unavailable => tr("无法验签", "Could not verify"),
+            Status::Keystore => tr("密钥库条目", "Keystore entries"),
+        }
+    }
+
+    fn new(file: String, status: Status, details: String) -> Self {
+        let mut result = Self {
             file,
             status,
-            groups: vec![DetailGroup {
-                title: None,
-                rows: Vec::new(),
-                extra: Some(details.clone()),
-            }],
-            warnings: Vec::new(),
             details,
+            certificate: String::new(),
+            groups: Vec::new(),
+            warnings: Vec::new(),
+        };
+        result.refresh_groups();
+        result
+    }
+
+    pub fn refresh_groups(&mut self) {
+        self.groups = match self.status {
+            Status::ApkVerified => parse_apk_groups(&self.details),
+            Status::Keystore => parse_keytool_groups(&self.details),
+            Status::AabVerified | Status::AabWarnings => parse_keytool_groups(&self.certificate),
+            _ => Vec::new(),
+        };
+        if self.groups.is_empty() {
+            let mut raw = DetailGroup::new(None);
+            raw.extra = Some(if self.certificate.trim().is_empty() {
+                self.details.clone()
+            } else {
+                format!("{}\n\n{}", self.details, self.certificate)
+            });
+            self.groups.push(raw);
         }
     }
 
     fn apk(file: String, valid: bool, details: String) -> Self {
-        let status = if valid { "验签通过" } else { "验签失败" };
-        if !valid {
-            return Self::raw(file, status, details);
-        }
-        let groups = parse_apk_groups(&details);
-        if groups.is_empty() {
-            Self::raw(file, status, details)
-        } else {
-            Self {
-                file,
-                status,
-                details,
-                warnings: Vec::new(),
-                groups,
-            }
-        }
+        Self::new(
+            file,
+            if valid {
+                Status::ApkVerified
+            } else {
+                Status::Failed
+            },
+            details,
+        )
     }
 
-    fn aab(file: String, status: &'static str, jarsigner: String, certificate: String) -> Self {
-        let details = if certificate.trim().is_empty() {
-            jarsigner.clone()
-        } else {
-            format!("{jarsigner}\n\n{certificate}")
+    fn aab(file: String, status: Status, jarsigner: String, certificate: String) -> Self {
+        let mut result = Self {
+            file,
+            status,
+            warnings: if matches!(status, Status::AabVerified | Status::AabWarnings) {
+                parse_jarsigner_warnings(&jarsigner)
+            } else {
+                Vec::new()
+            },
+            details: jarsigner,
+            certificate,
+            groups: Vec::new(),
         };
-        let mut warnings = Vec::new();
-        let mut groups = Vec::new();
-        if matches!(status, "验签通过" | "签名完整，存在签名者警告") {
-            warnings = parse_jarsigner_warnings(&jarsigner);
-            if !certificate.trim().is_empty() {
-                groups = parse_keytool_groups(&certificate);
-            }
-        }
-        if groups.is_empty() {
-            let mut result = Self::raw(file, status, details);
-            result.warnings = warnings;
-            result
-        } else {
-            Self {
-                file,
-                status,
-                details,
-                warnings,
-                groups,
-            }
-        }
+        result.refresh_groups();
+        result
     }
 
     pub fn keystore(file: String, details: String) -> Self {
-        let groups = parse_keytool_groups(&details);
-        if groups.is_empty() {
-            Self::raw(file, "密钥库条目", details)
-        } else {
-            Self {
-                file,
-                status: "密钥库条目",
-                details,
-                warnings: Vec::new(),
-                groups,
-            }
-        }
+        Self::new(file, Status::Keystore, details)
     }
 
     pub fn has_digest(&self) -> bool {
@@ -210,14 +223,15 @@ impl Verification {
 
     pub fn formatted_text(&self, format: DigestFormat) -> String {
         let mut text = format_groups(&self.groups, &self.details, format);
-        let raw_fallback =
-            self.groups.len() == 1 && self.groups[0].rows.is_empty() && self.groups[0].title.is_none();
+        let raw_fallback = self.groups.len() == 1
+            && self.groups[0].rows.is_empty()
+            && self.groups[0].title.is_none();
         if !self.warnings.is_empty() && !raw_fallback {
-            let mut lines = vec!["[警告信息]".to_owned()];
+            let mut lines = vec![tr("[警告信息]", "[Warnings]").to_owned()];
             for warning in &self.warnings {
                 let level = match warning.level {
-                    WarningLevel::Error => "错误",
-                    WarningLevel::Warning => "警告",
+                    WarningLevel::Error => tr("错误", "Error"),
+                    WarningLevel::Warning => tr("警告", "Warning"),
                 };
                 lines.push(format!("{level}: {}", warning.message));
             }
@@ -268,23 +282,31 @@ pub fn verify(file: &Path) -> Verification {
     match PackageKind::from_path(file) {
         Some(PackageKind::Apk) => match Tools::locate().and_then(|tools| tools.verify_apk(file)) {
             Ok((valid, details)) => Verification::apk(name, valid, details),
-            Err(error) => Verification::raw(name, "无法验签", error.to_string()),
+            Err(error) => Verification::new(name, Status::Unavailable, error.to_string()),
         },
         Some(PackageKind::Aab) => match Tools::locate().and_then(|tools| tools.verify_aab(file)) {
             Ok((status, jarsigner, certificate)) => {
                 Verification::aab(name, status, jarsigner, certificate)
             }
-            Err(error) => Verification::raw(name, "无法验签", error.to_string()),
+            Err(error) => Verification::new(name, Status::Unavailable, error.to_string()),
         },
-        Some(PackageKind::Keystore) => Verification::raw(
+        Some(PackageKind::Keystore) => Verification::new(
             name,
-            "无法验签",
-            "密钥库需提供 storePassword 后查看条目。".to_owned(),
+            Status::Unavailable,
+            tr(
+                "密钥库需提供 storePassword 后查看条目。",
+                "Enter the keystore password to view its entries.",
+            )
+            .to_owned(),
         ),
-        None => Verification::raw(
+        None => Verification::new(
             name,
-            "无法验签",
-            "请选择 .apk、.aab、.jks 或 .keystore 文件。".to_owned(),
+            Status::Unavailable,
+            tr(
+                "请选择 .apk、.aab、.jks 或 .keystore 文件。",
+                "Choose an .apk, .aab, .jks or .keystore file.",
+            )
+            .to_owned(),
         ),
     }
 }
@@ -331,7 +353,11 @@ impl Tools {
         if !signer.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("找不到 apksigner：{}", signer.display()),
+                tr_format!(
+                    "找不到 apksigner：{}",
+                    "Could not find apksigner at {}",
+                    signer.display()
+                ),
             ));
         }
         let mut command = self.java_tool("java");
@@ -357,7 +383,7 @@ impl Tools {
         Ok((output.status.success(), output_text(&output)))
     }
 
-    fn verify_aab(&self, file: &Path) -> io::Result<(&'static str, String, String)> {
+    fn verify_aab(&self, file: &Path) -> io::Result<(Status, String, String)> {
         let output = run(self
             .java_tool("jarsigner")
             .args([
@@ -370,15 +396,13 @@ impl Tools {
         let jarsigner = output_text(&output);
         let has_verdict = |message: &str| jarsigner.lines().any(|line| line.trim() == message);
         let status = match output.status.code() {
-            Some(0) if has_verdict("jar verified.") => "验签通过",
+            Some(0) if has_verdict("jar verified.") => Status::AabVerified,
             // jarsigner's code 4 covers certificate and algorithm warnings.
-            Some(4) if has_verdict("jar verified, with signer errors.") => {
-                "签名完整，存在签名者警告"
-            }
+            Some(4) if has_verdict("jar verified, with signer errors.") => Status::AabWarnings,
             _ if has_verdict("jar is unsigned.") => {
-                return Ok(("文件未签名", jarsigner, String::new()));
+                return Ok((Status::Unsigned, jarsigner, String::new()));
             }
-            _ => return Ok(("验签失败", jarsigner, String::new())),
+            _ => return Ok((Status::Failed, jarsigner, String::new())),
         };
         let certificate = run(self
             .java_tool("keytool")
@@ -394,7 +418,10 @@ impl Tools {
 
     pub(crate) fn inspect_keystore(&self, file: &Path, password: &str) -> io::Result<String> {
         if password.is_empty() {
-            return Err(io::Error::other("请填写 storePassword。"));
+            return Err(io::Error::other(tr(
+                "请填写 storePassword。",
+                "Enter the keystore password.",
+            )));
         }
         checked_output(
             self.java_tool("keytool")
@@ -428,8 +455,9 @@ pub(crate) fn run(command: &mut Command) -> io::Result<Output> {
     command.output().map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!(
+            tr_format!(
                 "无法启动 {}：{error}",
+                "Could not start {}: {error}",
                 command.get_program().to_string_lossy()
             ),
         )
@@ -442,7 +470,11 @@ pub(crate) fn checked_output(command: &mut Command) -> io::Result<String> {
     if output.status.success() {
         Ok(text)
     } else {
-        Err(io::Error::other(format!("{}：{text}", output.status)))
+        Err(io::Error::other(tr_format!(
+            "{}：{text}",
+            "{}: {text}",
+            output.status
+        )))
     }
 }
 
@@ -469,7 +501,7 @@ fn parse_apk_groups(raw: &str) -> Vec<DetailGroup> {
             && number.chars().all(|ch| ch.is_ascii_digit())
         {
             recognized = true;
-            let title = format!("签名者 #{number}");
+            let title = tr_format!("签名者 #{number}", "Signer #{number}");
             let index = match signers
                 .iter()
                 .position(|group| group.title.as_deref() == Some(title.as_str()))
@@ -499,8 +531,8 @@ fn parse_apk_groups(raw: &str) -> Vec<DetailGroup> {
         if trimmed == "Verifies" {
             recognized = true;
             overview.push(DetailRow {
-                label: "校验结果".to_owned(),
-                value: "通过".to_owned(),
+                label: tr("校验结果", "Result").to_owned(),
+                value: tr("通过", "Passed").to_owned(),
                 digest: false,
             });
             continue;
@@ -526,7 +558,7 @@ fn parse_apk_groups(raw: &str) -> Vec<DetailGroup> {
     }
     let mut groups = Vec::new();
     if !overview.is_empty() {
-        let mut group = DetailGroup::new(Some("验签结果".to_owned()));
+        let mut group = DetailGroup::new(Some(tr("验签结果", "Verification results").to_owned()));
         group.rows = overview;
         groups.push(group);
     }
@@ -539,11 +571,11 @@ fn apk_overview_label(label: &str) -> String {
         && let Some((scheme, detail)) = rest.split_once(" scheme (")
     {
         let detail = detail.trim_end_matches(')');
-        return format!("{scheme} 方案（{detail}）");
+        return tr_format!("{scheme} 方案（{detail}）", "{scheme} scheme ({detail})");
     }
     match label {
-        "Verified for SourceStamp" => "SourceStamp 校验".to_owned(),
-        "Number of signers" => "签名者数量".to_owned(),
+        "Verified for SourceStamp" => tr("SourceStamp 校验", "Source stamp verified").to_owned(),
+        "Number of signers" => tr("签名者数量", "Number of signers").to_owned(),
         other => other.to_owned(),
     }
 }
@@ -552,15 +584,15 @@ fn apk_signer_label(label: &str) -> (String, bool) {
     let lower = label.to_ascii_lowercase();
     let digest = lower.contains("digest");
     let friendly = match lower.as_str() {
-        "certificate dn" => "证书 DN",
-        "certificate sha-256 digest" => "证书 SHA-256 摘要",
-        "certificate sha-1 digest" => "证书 SHA-1 摘要",
-        "certificate md5 digest" => "证书 MD5 摘要",
-        "key algorithm" => "密钥算法",
-        "key size (bits)" => "密钥长度（位）",
-        "public key sha-256 digest" => "公钥 SHA-256 摘要",
-        "public key sha-1 digest" => "公钥 SHA-1 摘要",
-        "public key md5 digest" => "公钥 MD5 摘要",
+        "certificate dn" => tr("证书 DN", "Certificate DN"),
+        "certificate sha-256 digest" => tr("证书 SHA-256 摘要", "Certificate SHA-256 digest"),
+        "certificate sha-1 digest" => tr("证书 SHA-1 摘要", "Certificate SHA-1 digest"),
+        "certificate md5 digest" => tr("证书 MD5 摘要", "Certificate MD5 digest"),
+        "key algorithm" => tr("密钥算法", "Key algorithm"),
+        "key size (bits)" => tr("密钥长度（位）", "Key size (bits)"),
+        "public key sha-256 digest" => tr("公钥 SHA-256 摘要", "Public key SHA-256 digest"),
+        "public key sha-1 digest" => tr("公钥 SHA-1 摘要", "Public key SHA-1 digest"),
+        "public key md5 digest" => tr("公钥 MD5 摘要", "Public key MD5 digest"),
         _ => return (label.to_owned(), digest),
     };
     (friendly.to_owned(), digest)
@@ -671,9 +703,12 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
         if let Some(alias) = trimmed.strip_prefix("Alias name: ") {
             flush_group(&mut groups, &mut current);
             signer = None;
-            let builder = current_group(&mut current, Some("密钥库条目".to_owned()));
+            let builder = current_group(
+                &mut current,
+                Some(tr("密钥库条目", "Keystore entries").to_owned()),
+            );
             builder.rows.push(DetailRow {
-                label: "keyAlias".to_owned(),
+                label: tr("keyAlias", "Key alias").to_owned(),
                 value: alias.trim().to_owned(),
                 digest: false,
             });
@@ -685,8 +720,8 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
             && number.chars().all(|ch| ch.is_ascii_digit())
         {
             flush_group(&mut groups, &mut current);
-            signer = Some(format!("Signer #{number}"));
-            current = Some(GroupBuilder::new(Some(format!("签名者 #{number}"))));
+            signer = Some(tr_format!("签名者 #{number}", "Signer #{number}"));
+            current = Some(GroupBuilder::new(signer.clone()));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Certificate #")
@@ -702,21 +737,29 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
             }
             if current.is_none() {
                 let title = match &signer {
-                    Some(signer) => format!("{signer} · 证书 #{number}"),
-                    None => format!("证书 #{number}"),
+                    Some(signer) => tr_format!(
+                        "{signer} · 证书 #{number}",
+                        "{signer} · Certificate #{number}"
+                    ),
+                    None => tr_format!("证书 #{number}", "Certificate #{number}"),
                 };
                 current = Some(GroupBuilder::new(Some(title)));
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Certificate[")
-            && let Some(number) = rest.strip_suffix("]:").and_then(|value| value.parse::<usize>().ok())
+            && let Some(number) = rest
+                .strip_suffix("]:")
+                .and_then(|value| value.parse::<usize>().ok())
         {
             if number > 1 {
                 flush_group(&mut groups, &mut current);
                 let title = match &signer {
-                    Some(signer) => format!("{signer} · 证书 #{number}"),
-                    None => format!("证书 #{number}"),
+                    Some(signer) => tr_format!(
+                        "{signer} · 证书 #{number}",
+                        "{signer} · Certificate #{number}"
+                    ),
+                    None => tr_format!("证书 #{number}", "Certificate #{number}"),
                 };
                 current = Some(GroupBuilder::new(Some(title)));
             }
@@ -751,7 +794,7 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
             && let Some((label, value)) = raw_line.split_once(": ")
             && let Some(friendly) = keytool_label(label.trim())
         {
-            let builder = current_group(&mut current, Some("密钥库".to_owned()));
+            let builder = current_group(&mut current, Some(tr("密钥库", "Keystore").to_owned()));
             builder.rows.push(DetailRow {
                 label: friendly.to_owned(),
                 value: value.trim().to_owned(),
@@ -763,9 +806,9 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
             && let Some(rest) = trimmed.strip_prefix("Your keystore contains ")
             && let Some(number) = rest.split_whitespace().next()
         {
-            let builder = current_group(&mut current, Some("密钥库".to_owned()));
+            let builder = current_group(&mut current, Some(tr("密钥库", "Keystore").to_owned()));
             builder.rows.push(DetailRow {
-                label: "条目数量".to_owned(),
+                label: tr("条目数量", "Number of entries").to_owned(),
                 value: number.to_owned(),
                 digest: false,
             });
@@ -786,29 +829,29 @@ pub(crate) fn parse_keytool_groups(text: &str) -> Vec<DetailGroup> {
 fn fingerprint_label(label: &str) -> Option<&'static str> {
     let upper = label.to_ascii_uppercase();
     match upper.as_str() {
-        "SHA1" | "SHA-1" => Some("SHA-1 指纹"),
-        "SHA256" | "SHA-256" => Some("SHA-256 指纹"),
-        "SHA384" | "SHA-384" => Some("SHA-384 指纹"),
-        "SHA512" | "SHA-512" => Some("SHA-512 指纹"),
-        "MD5" => Some("MD5 指纹"),
+        "SHA1" | "SHA-1" => Some(tr("SHA-1 指纹", "SHA-1 fingerprint")),
+        "SHA256" | "SHA-256" => Some(tr("SHA-256 指纹", "SHA-256 fingerprint")),
+        "SHA384" | "SHA-384" => Some(tr("SHA-384 指纹", "SHA-384 fingerprint")),
+        "SHA512" | "SHA-512" => Some(tr("SHA-512 指纹", "SHA-512 fingerprint")),
+        "MD5" => Some(tr("MD5 指纹", "MD5 fingerprint")),
         _ => None,
     }
 }
 
 fn keytool_label(label: &str) -> Option<&'static str> {
     Some(match label {
-        "Keystore type" => "密钥库类型",
-        "Keystore provider" => "密钥库提供方",
-        "Creation date" => "创建日期",
-        "Entry type" => "条目类型",
-        "Certificate chain length" => "证书链长度",
-        "Owner" => "所有者",
-        "Issuer" => "颁发者",
-        "Serial number" => "序列号",
-        "Valid from" => "有效期",
-        "Signature algorithm name" => "签名算法",
-        "Subject Public Key Algorithm" => "公钥算法",
-        "Version" => "版本",
+        "Keystore type" => tr("密钥库类型", "Keystore type"),
+        "Keystore provider" => tr("密钥库提供方", "Keystore provider"),
+        "Creation date" => tr("创建日期", "Creation date"),
+        "Entry type" => tr("条目类型", "Entry type"),
+        "Certificate chain length" => tr("证书链长度", "Certificate chain length"),
+        "Owner" => tr("所有者", "Owner"),
+        "Issuer" => tr("颁发者", "Issuer"),
+        "Serial number" => tr("序列号", "Serial number"),
+        "Valid from" => tr("有效期", "Validity"),
+        "Signature algorithm name" => tr("签名算法", "Signature algorithm"),
+        "Subject Public Key Algorithm" => tr("公钥算法", "Public key algorithm"),
+        "Version" => tr("版本", "Version"),
         _ => return None,
     })
 }
@@ -838,16 +881,19 @@ Signer #1 public key MD5 digest: 603b75a89b3dc3cd36b9bd9afe2896b4\n";
     #[test]
     fn parses_apk_signature_details() {
         let verification = Verification::apk("app.apk".into(), true, APK_OUTPUT.into());
-        assert_eq!(verification.status, "验签通过");
+        assert_eq!(verification.status(), "Signature verified");
         assert!(verification.has_digest());
         assert_eq!(verification.groups.len(), 2);
-        assert_eq!(verification.groups[0].title.as_deref(), Some("验签结果"));
-        assert_eq!(verification.groups[1].title.as_deref(), Some("签名者 #1"));
+        assert_eq!(
+            verification.groups[0].title.as_deref(),
+            Some("Verification results")
+        );
+        assert_eq!(verification.groups[1].title.as_deref(), Some("Signer #1"));
         let signer = &verification.groups[1];
-        assert_eq!(signer.rows[0].label, "证书 DN");
+        assert_eq!(signer.rows[0].label, "Certificate DN");
         assert_eq!(signer.rows[0].value, "CN=Fixture");
         assert!(!signer.rows[0].digest);
-        assert_eq!(signer.rows[1].label, "证书 SHA-256 摘要");
+        assert_eq!(signer.rows[1].label, "Certificate SHA-256 digest");
         assert!(signer.rows[1].digest);
         assert_eq!(signer.rows.len(), 9);
     }
@@ -856,7 +902,7 @@ Signer #1 public key MD5 digest: 603b75a89b3dc3cd36b9bd9afe2896b4\n";
     fn formats_digests_with_case_and_colons() {
         let verification = Verification::apk("app.apk".into(), true, APK_OUTPUT.into());
         let plain = verification.formatted_text(DigestFormat::default());
-        assert!(plain.contains("证书 SHA-256 摘要: 55cba5e9ab2b4657dbdcb0acae10449d6225dc03ef4fb285d3f5ae63825a09b2"));
+        assert!(plain.contains("Certificate SHA-256 digest: 55cba5e9ab2b4657dbdcb0acae10449d6225dc03ef4fb285d3f5ae63825a09b2"));
 
         let upper = verification.formatted_text(DigestFormat {
             uppercase: true,
@@ -923,7 +969,7 @@ KeyIdentifier [\n\
     fn collapses_aab_warnings_and_parses_certificate() {
         let verification = Verification::aab(
             "app.aab".into(),
-            "签名完整，存在签名者警告",
+            Status::AabWarnings,
             AAB_JARSIGNER.into(),
             AAB_KEYTOOL.into(),
         );
@@ -932,13 +978,19 @@ KeyIdentifier [\n\
         assert_eq!(verification.warnings[2].level, WarningLevel::Warning);
         assert_eq!(verification.groups.len(), 1);
         let group = &verification.groups[0];
-        assert_eq!(group.title.as_deref(), Some("签名者 #1"));
+        assert_eq!(group.title.as_deref(), Some("Signer #1"));
         assert_eq!(group.rows.len(), 9);
-        assert_eq!(group.rows[4].label, "SHA-1 指纹");
+        assert_eq!(group.rows[4].label, "SHA-1 fingerprint");
         assert!(group.rows[4].digest);
-        assert_eq!(group.rows[5].label, "SHA-256 指纹");
+        assert_eq!(group.rows[5].label, "SHA-256 fingerprint");
         assert!(group.rows[5].digest);
-        assert!(group.extra.as_ref().unwrap().contains("ObjectId: 2.5.29.14"));
+        assert!(
+            group
+                .extra
+                .as_ref()
+                .unwrap()
+                .contains("ObjectId: 2.5.29.14")
+        );
     }
 
     #[test]
@@ -969,19 +1021,28 @@ SubjectKeyIdentifier [\n\
 *******************************************\n";
         let groups = parse_keytool_groups(text);
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].title.as_deref(), Some("密钥库"));
-        assert_eq!(groups[1].title.as_deref(), Some("密钥库条目"));
-        assert_eq!(groups[1].rows[0].label, "keyAlias");
+        assert_eq!(groups[0].title.as_deref(), Some("Keystore"));
+        assert_eq!(groups[1].title.as_deref(), Some("Keystore entries"));
+        assert_eq!(groups[1].rows[0].label, "Key alias");
         assert_eq!(groups[1].rows[0].value, "test");
         assert!(groups[1].extra.is_some());
-        assert_eq!(
-            groups[1]
-                .rows
-                .iter()
-                .filter(|row| row.digest)
-                .count(),
-            2
+        assert_eq!(groups[1].rows.iter().filter(|row| row.digest).count(), 2);
+    }
+
+    #[test]
+    fn aab_without_certificate_keeps_raw_output_after_refresh() {
+        let mut result = Verification::aab(
+            "app.aab".into(),
+            Status::AabWarnings,
+            AAB_JARSIGNER.into(),
+            String::new(),
         );
+        result.refresh_groups();
+        assert_eq!(
+            result.formatted_text(DigestFormat::default()),
+            AAB_JARSIGNER.trim()
+        );
+        assert_eq!(result.warnings.len(), 4);
     }
 
     #[test]

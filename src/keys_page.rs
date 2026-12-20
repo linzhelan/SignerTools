@@ -1,6 +1,7 @@
+use crate::language::tr;
 use crate::{
     BLUE, BORDER, MUTED, Page, Picker, SignerTools, action,
-    profiles::{CERTIFICATE_FIELDS, KeystoreFormat, NewKeystore, Passwords, Profile, Profiles},
+    profiles::{KeystoreFormat, NewKeystore, Passwords, Profile, Profiles, certificate_fields},
     section_title,
     signing::ApkSchemes,
     verification,
@@ -161,12 +162,15 @@ impl SignerTools {
         aliases.clear();
         let password = credentials.store.read(cx).value().to_string();
         if password.is_empty() {
-            self.notice = Some((false, "请填写 storePassword。".into()));
+            self.notice = Some((
+                false,
+                tr("请填写 storePassword。", "Enter the keystore password.").into(),
+            ));
             cx.notify();
             return;
         }
         self.work(
-            "正在读取 keyAlias…",
+            tr("正在读取 keyAlias…", "Reading key aliases…"),
             cx,
             move || Profiles::aliases(&file, &password),
             |view, discovered| {
@@ -197,7 +201,7 @@ impl SignerTools {
         let file = file.clone();
         let passwords = credentials.read(cx);
         self.work(
-            "正在导入密钥库…",
+            tr("正在导入密钥库…", "Importing keystore…"),
             cx,
             move || store.import(&file, name, alias, &passwords),
             Self::add_profile,
@@ -219,8 +223,9 @@ impl SignerTools {
                 cx.new(|cx| {
                     let input = InputState::new(window, cx);
                     match index {
-                        0 => input.placeholder("默认使用配置名称"),
-                        5 => input.placeholder("例如 CN"),
+                        0 => input
+                            .placeholder(tr("默认使用配置名称", "Defaults to the profile name")),
+                        5 => input.placeholder(tr("例如 CN", "e.g. US")),
                         _ => input,
                     }
                 })
@@ -245,13 +250,20 @@ impl SignerTools {
         {
             self.notice = Some((
                 false,
-                "请核对 storePassword 和 keyPassword 的确认输入。".into(),
+                tr(
+                    "请核对 storePassword 和 keyPassword 的确认输入。",
+                    "Make sure each password matches its confirmation.",
+                )
+                .into(),
             ));
             cx.notify();
             return;
         }
         let Ok(years) = form.years.read(cx).value().trim().parse::<u32>() else {
-            self.notice = Some((false, "请输入整数有效期（年）。".into()));
+            self.notice = Some((
+                false,
+                tr("请输入整数有效期（年）。", "Enter a whole number of years.").into(),
+            ));
             cx.notify();
             return;
         };
@@ -275,7 +287,7 @@ impl SignerTools {
         };
         let path = form.export_path.clone();
         self.work(
-            "正在创建签名密钥…",
+            tr("正在创建签名密钥…", "Creating signing key…"),
             cx,
             move || {
                 let profile = store.create(options)?;
@@ -288,12 +300,11 @@ impl SignerTools {
                     view.notice = Some(match exported {
                         Ok(path) => (
                             true,
-                            format!("已创建签名配置。副本位置  {}", path.display()),
+                            tr_format!("已创建签名配置。副本位置  {}", "Profile created. Copy saved to {}", path.display()),
                         ),
                         Err(error) => (
                             false,
-                            format!(
-                                "已创建签名配置，副本保存失败。可在证书详情中找到密钥库。\n{error}"
+                            tr_format!("已创建签名配置，副本保存失败。可在证书详情中找到密钥库。\n{error}", "Profile created, but the copy could not be saved. Open Certificate to find the keystore.\n{error}"
                             ),
                         ),
                     });
@@ -332,15 +343,30 @@ impl SignerTools {
                                 path.set_extension(extension);
                             }
                             if path.exists() {
-                                view.notice =
-                                    Some((false, "请选择新的文件名，已有密钥库会保留。".into()));
+                                view.notice = Some((
+                                    false,
+                                    tr(
+                                        "请选择新的文件名，已有密钥库会保留。",
+                                        "Choose a new file name to keep the existing keystore.",
+                                    )
+                                    .into(),
+                                ));
                             } else {
                                 form.export_path = Some(path);
                                 view.notice = None;
                             }
                         }
                         Ok(Ok(None)) => return,
-                        _ => view.notice = Some((false, "无法打开保存位置选择器。".into())),
+                        _ => {
+                            view.notice = Some((
+                                false,
+                                tr(
+                                    "无法打开保存位置选择器。",
+                                    "Could not open the save dialog.",
+                                )
+                                .into(),
+                            ))
+                        }
                     }
                     cx.notify();
                 }
@@ -389,7 +415,7 @@ impl SignerTools {
         let passwords = fields.read(cx);
         let return_to_sign = *return_to_sign;
         self.work(
-            "正在验证签名凭据…",
+            tr("正在验证签名凭据…", "Checking signing credentials…"),
             cx,
             move || store.update_credentials(&profile, &passwords),
             move |view, ()| {
@@ -397,7 +423,10 @@ impl SignerTools {
                 if return_to_sign && view.page == Page::Keys {
                     view.page = Page::Sign;
                 }
-                view.notice = Some((true, "签名凭据已更新。".into()));
+                view.notice = Some((
+                    true,
+                    tr("签名凭据已更新。", "Signing credentials updated.").into(),
+                ));
             },
         );
     }
@@ -406,7 +435,14 @@ impl SignerTools {
         self.signing.selected = Some(profile.id);
         self.profiles.push(profile);
         self.keys.cancel_form();
-        self.notice = Some((true, "签名配置已保存，可在签名页选用。".into()));
+        self.notice = Some((
+            true,
+            tr(
+                "签名配置已保存，可在签名页选用。",
+                "Profile saved. You can now select it on the Sign page.",
+            )
+            .into(),
+        ));
     }
 
     fn rename_profile(&mut self, cx: &mut Context<Self>) {
@@ -423,7 +459,10 @@ impl SignerTools {
             .clone();
         profile.name = name.read(cx).value().trim().to_owned();
         if profile.name.is_empty() {
-            self.notice = Some((false, "请输入显示名称。".into()));
+            self.notice = Some((
+                false,
+                tr("请输入显示名称。", "Enter a display name.").into(),
+            ));
             cx.notify();
             return;
         }
@@ -461,7 +500,7 @@ impl SignerTools {
 
     fn save_profile(&mut self, store: Profiles, profile: Profile, cx: &mut Context<Self>) {
         self.work(
-            "正在保存签名配置…",
+            tr("正在保存签名配置…", "Saving profile…"),
             cx,
             move || {
                 store.save(&profile)?;
@@ -486,9 +525,15 @@ impl SignerTools {
         };
         let decision = window.prompt(
             PromptLevel::Warning,
-            "移除签名配置？",
-            Some("应用数据目录中的密钥库文件会保留。"),
-            &[PromptButton::ok("移除配置"), PromptButton::cancel("取消")],
+            tr("移除签名配置？", "Remove this signing profile?"),
+            Some(tr(
+                "应用数据目录中的密钥库文件会保留。",
+                "The keystore file will remain in the app data folder.",
+            )),
+            &[
+                PromptButton::ok(tr("移除配置", "Remove profile")),
+                PromptButton::cancel(tr("取消", "Cancel")),
+            ],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -497,7 +542,7 @@ impl SignerTools {
             }
             let _ = this.update(cx, |view, cx| {
                 view.work(
-                    "正在移除配置…",
+                    tr("正在移除配置…", "Removing profile…"),
                     cx,
                     move || {
                         store.remove(id)?;
@@ -512,8 +557,11 @@ impl SignerTools {
                         view.keys.cancel_form();
                         view.notice = Some(
                             credential_error
-                                .map_or((true, "已移除签名配置。".into()), |error| {
-                                    (false, format!("已移除配置。系统凭据清除失败：{error}"))
+                                .map_or((true, tr("已移除签名配置。", "Signing profile removed.").into()), |error| {
+                                    (false, tr_format!(
+                                        "已移除配置。系统凭据清除失败：{error}",
+                                        "Profile removed, but the saved credentials could not be cleared: {error}",
+                                    ))
                                 }),
                         );
                     },
@@ -533,28 +581,35 @@ impl SignerTools {
             div()
                 .flex()
                 .gap_2()
-                .child(action("import-key", "导入密钥库", true, inactive).on_click(
-                    cx.listener(|view, _, window, cx| view.choose(Picker::Import, window, cx)),
-                ))
                 .child(
-                    action("new-key", "新建密钥库", false, inactive)
+                    action(
+                        "import-key",
+                        tr("导入密钥库", "Import keystore"),
+                        true,
+                        inactive,
+                    )
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.choose(Picker::Import, window, cx)),
+                    ),
+                )
+                .child(
+                    action("new-key", tr("新建密钥库", "New keystore"), false, inactive)
                         .on_click(cx.listener(|view, _, window, cx| view.begin_create(window, cx))),
                 ),
         );
 
         body.when(self.profiles.is_empty(), |view| {
-            view.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("导入已有密钥库，或创建新的签名密钥。"),
-            )
+            view.child(div().text_color(rgb(MUTED)).child(tr(
+                "导入已有密钥库，或创建新的签名密钥。",
+                "Import an existing keystore or create a new signing key.",
+            )))
         })
         .children(self.profiles.iter().enumerate().map(|(index, profile)| {
             let id = profile.id;
             let name = profile.name.clone();
             let modes = profile.apk_schemes;
             let label = modes.map_or_else(
-                || "自动".to_owned(),
+                || tr("自动", "Automatic").to_owned(),
                 |schemes| {
                     ApkSchemes::NAMES
                         .into_iter()
@@ -581,30 +636,35 @@ impl SignerTools {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child(format!("keyAlias  {}", profile.alias)),
-                        )
+                        .child(div().text_color(rgb(MUTED)).child(tr_format!(
+                            "keyAlias  {}",
+                            "Key alias  {}",
+                            profile.alias
+                        )))
                         .child(self.copy_action(
                             format!("profile-alias-{id}"),
                             profile.alias.clone(),
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child(format!("APK 签名模式  {label}")),
-                )
+                .child(div().text_color(rgb(MUTED)).child(tr_format!(
+                    "APK 签名模式  {label}",
+                    "APK signing mode  {label}"
+                )))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            action(("apk-schemes", index), "签名模式", false, busy).on_click(
-                                cx.listener(move |view, _, _, cx| {
+                            action(
+                                ("apk-schemes", index),
+                                tr("签名模式", "Signing mode"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
                                     view.keys.form = Some(KeyForm::Schemes {
                                         id,
                                         custom: modes.is_some(),
@@ -612,21 +672,27 @@ impl SignerTools {
                                     });
                                     view.notice = None;
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                         )
                         .child(
-                            action(("key-certificate", index), "证书详情", false, busy).on_click(
-                                cx.listener(move |view, _, _, cx| {
+                            action(
+                                ("key-certificate", index),
+                                tr("证书详情", "Certificate"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
                                     view.keys.details =
                                         (view.keys.details != Some(id)).then_some(id);
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                         )
                         .child(
-                            action(("rename-key", index), "重命名", false, busy).on_click(
-                                cx.listener(move |view, _, window, cx| {
+                            action(("rename-key", index), tr("重命名", "Rename"), false, busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.keys.form = Some(KeyForm::Rename {
                                         id,
                                         name: cx.new(|cx| {
@@ -635,27 +701,38 @@ impl SignerTools {
                                     });
                                     view.notice = None;
                                     cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            action(("update-credentials", index), "更新凭据", false, busy)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.begin_credentials(id, window, cx);
                                 })),
                         )
                         .child(
-                            action(("remove-key", index), "移除配置", false, busy).on_click(
-                                cx.listener(move |view, _, window, cx| {
-                                    view.remove_profile(id, window, cx)
-                                }),
-                            ),
+                            action(
+                                ("update-credentials", index),
+                                tr("更新凭据", "Update credentials"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.begin_credentials(id, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            action(
+                                ("remove-key", index),
+                                tr("移除配置", "Remove profile"),
+                                false,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| view.remove_profile(id, window, cx),
+                            )),
                         ),
                 )
                 .when(self.keys.details == Some(id), |view| {
                     let groups = verification::parse_keytool_groups(&profile.certificate);
                     let format = self.digest_format();
-                    let all_text = verification::format_groups(&groups, &profile.certificate, format);
+                    let all_text =
+                        verification::format_groups(&groups, &profile.certificate, format);
                     let has_digest = groups
                         .iter()
                         .any(|group| group.rows.iter().any(|row| row.digest));
@@ -681,7 +758,7 @@ impl SignerTools {
                                 )
                                 .child(self.copy_action_named(
                                     format!("certificate-path-{id}"),
-                                    "复制路径",
+                                    tr("复制路径", "Copy path"),
                                     path,
                                     cx,
                                 )),
@@ -700,7 +777,7 @@ impl SignerTools {
                             })
                             .child(self.copy_action_named(
                                 format!("certificate-all-{id}"),
-                                "复制全部",
+                                tr("复制全部", "Copy all"),
                                 all_text,
                                 cx,
                             )),
@@ -716,8 +793,8 @@ impl SignerTools {
 
     fn render_key_form(&self, form: &KeyForm, cx: &Context<Self>) -> Div {
         let busy = self.busy.is_some();
-        let cancel = action("cancel-key-edit", "取消", false, busy).on_click(cx.listener(
-            |view, _, _, cx| {
+        let cancel = action("cancel-key-edit", tr("取消", "Cancel"), false, busy).on_click(
+            cx.listener(|view, _, _, cx| {
                 if matches!(
                     &view.keys.form,
                     Some(KeyForm::Credentials {
@@ -730,8 +807,8 @@ impl SignerTools {
                 view.keys.cancel_form();
                 view.notice = None;
                 cx.notify();
-            },
-        ));
+            }),
+        );
         let panel = div().flex().flex_col().gap_4();
         match form {
             KeyForm::Import {
@@ -743,7 +820,7 @@ impl SignerTools {
                 let chosen = alias.clone();
                 let import_path = file.display().to_string();
                 panel
-                    .child(section_title("导入密钥库"))
+                    .child(section_title(tr("导入密钥库", "Import keystore")))
                     .child(
                         div()
                             .flex()
@@ -761,20 +838,20 @@ impl SignerTools {
                             )
                             .child(self.copy_action_named(
                                 "import-keystore-path",
-                                "复制路径",
+                                tr("复制路径", "Copy path"),
                                 import_path,
                                 cx,
                             )),
                     )
-                    .child(field("storePassword", &credentials.store, true, busy))
+                    .child(field(tr("storePassword", "Keystore password"), &credentials.store, true, busy))
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(field("keyAlias", alias, true, busy))
+                            .child(field(tr("keyAlias", "Key alias"), alias, true, busy))
                             .child(
-                                action("list-aliases", "读取 keyAlias", false, busy).on_click(
+                                action("list-aliases", tr("读取 keyAlias", "Load aliases"), false, busy).on_click(
                                     cx.listener(|view, _, _, cx| view.lookup_aliases(cx)),
                                 ),
                             ),
@@ -803,29 +880,29 @@ impl SignerTools {
                             }),
                         ))
                     })
-                    .child(field("keyPassword", &credentials.key, true, busy))
+                    .child(field(tr("keyPassword", "Key password"), &credentials.key, true, busy))
                     .child(
                         form_actions().child(cancel).child(
-                            action("save-import", "验证并导入", true, busy)
+                            action("save-import", tr("验证并导入", "Verify and import"), true, busy)
                                 .on_click(cx.listener(|view, _, _, cx| view.import_profile(cx))),
                         ),
                     )
             }
             KeyForm::Create(form) => panel
-                .child(section_title("密钥库"))
+                .child(section_title(tr("密钥库", "Keystore")))
                 .child(
                     div()
                         .flex()
                         .items_end()
                         .gap_3()
-                        .child(field("配置名称", &form.name, true, busy))
+                        .child(field(tr("配置名称", "Profile name"), &form.name, true, busy))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
                                 .text_sm()
-                                .child("格式")
+                                .child(tr("格式", "Format"))
                                 .child(
                                     div().flex().gap_2().children(
                                         [
@@ -854,9 +931,9 @@ impl SignerTools {
                 )
                 .child(
                     form_row()
-                        .child(field("storePassword", &form.credentials.store, true, busy))
+                        .child(field(tr("storePassword", "Keystore password"), &form.credentials.store, true, busy))
                         .child(field(
-                            "确认 storePassword",
+                            tr("确认 storePassword", "Confirm keystore password"),
                             &form.store_confirmation,
                             true,
                             busy,
@@ -868,7 +945,7 @@ impl SignerTools {
                         .items_center()
                         .gap_2()
                         .child(
-                            action("export-location", "另存副本…", false, busy).on_click(
+                            action("export-location", tr("另存副本…", "Save a copy…"), false, busy).on_click(
                                 cx.listener(|view, _, window, cx| {
                                     view.choose_keystore_export(window, cx)
                                 }),
@@ -881,12 +958,12 @@ impl SignerTools {
                                 .text_sm()
                                 .text_color(rgb(MUTED))
                                 .child(form.export_path.as_ref().map_or_else(
-                                    || "可选 · 默认保存到 ./data/keystores".to_owned(),
+                                    || tr("可选 · 默认保存到 ./data/keystores", "Optional · Saved in ./data/keystores by default").to_owned(),
                                     |path| path.display().to_string(),
                                 )),
                         )
                         .when(form.export_path.is_some(), |row| {
-                            row.child(action("clear-export", "取消另存", false, busy).on_click(
+                            row.child(action("clear-export", tr("取消另存", "Cancel copy"), false, busy).on_click(
                                 cx.listener(|view, _, _, cx| {
                                     if let Some(KeyForm::Create(form)) = &mut view.keys.form {
                                         form.export_path = None;
@@ -901,19 +978,19 @@ impl SignerTools {
                         .border_t_1()
                         .border_color(rgb(BORDER))
                         .pt_4()
-                        .child(section_title("密钥")),
+                        .child(section_title(tr("密钥", "Key"))),
                 )
                 .child(
                     form_row()
-                        .child(field("keyAlias", &form.alias, true, busy))
-                        .child(field("有效期（年）", &form.years, true, busy)),
+                        .child(field(tr("keyAlias", "Key alias"), &form.alias, true, busy))
+                        .child(field(tr("有效期（年）", "Validity (years)"), &form.years, true, busy)),
                 )
                 .when(form.format == KeystoreFormat::Jks, |panel| {
                     panel.child(
                         form_row()
-                            .child(field("keyPassword", &form.credentials.key, true, busy))
+                            .child(field(tr("keyPassword", "Key password"), &form.credentials.key, true, busy))
                             .child(field(
-                                "确认 keyPassword",
+                                tr("确认 keyPassword", "Confirm key password"),
                                 &form.key_confirmation,
                                 true,
                                 busy,
@@ -925,7 +1002,7 @@ impl SignerTools {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("PKCS#12 使用与 storePassword 相同的 keyPassword。"),
+                            .child(tr("PKCS#12 使用与 storePassword 相同的 keyPassword。", "PKCS#12 uses the keystore password for the key.")),
                     )
                 })
                 .child(
@@ -936,14 +1013,14 @@ impl SignerTools {
                         .border_t_1()
                         .border_color(rgb(BORDER))
                         .pt_4()
-                        .child(section_title("证书信息（选填）"))
+                        .child(section_title(tr("证书信息（选填）", "Certificate details (optional)")))
                         .child(
                             action(
                                 "toggle-subject",
                                 if form.show_subject {
-                                    "收起"
+                                    tr("收起", "Collapse")
                                 } else {
-                                    "展开"
+                                    tr("展开", "Expand")
                                 },
                                 false,
                                 busy,
@@ -958,7 +1035,7 @@ impl SignerTools {
                 )
                 .when(form.show_subject, |panel| {
                     panel.children(
-                        CERTIFICATE_FIELDS
+                        certificate_fields()
                             .chunks_exact(2)
                             .zip(form.subject.chunks_exact(2))
                             .map(|(labels, inputs)| {
@@ -972,7 +1049,7 @@ impl SignerTools {
                 })
                 .child(
                     form_actions().child(cancel).child(
-                        action("create-keystore", "创建密钥库", true, busy)
+                        action("create-keystore", tr("创建密钥库", "Create keystore"), true, busy)
                             .on_click(cx.listener(|view, _, _, cx| view.create_profile(cx))),
                     ),
                 ),
@@ -983,28 +1060,28 @@ impl SignerTools {
                     .find(|profile| profile.id == *id)
                     .expect("profile being edited exists");
                 panel
-                    .child(section_title("更新凭据"))
+                    .child(section_title(tr("更新凭据", "Update credentials")))
                     .child(
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child(format!("{}  ·  keyAlias  {}", profile.name, profile.alias)),
+                            .child(tr_format!("{}  ·  keyAlias  {}", "{}  ·  Key alias  {}", profile.name, profile.alias)),
                     )
                     .child(
                         form_row()
-                            .child(field("storePassword", &fields.store, true, busy))
-                            .child(field("keyPassword", &fields.key, true, busy)),
+                            .child(field(tr("storePassword", "Keystore password"), &fields.store, true, busy))
+                            .child(field(tr("keyPassword", "Key password"), &fields.key, true, busy)),
                     )
                     .child(
                         form_actions().child(cancel).child(
-                            action("save-credentials", "验证并保存", true, busy)
+                            action("save-credentials", tr("验证并保存", "Verify and save"), true, busy)
                                 .on_click(cx.listener(|view, _, _, cx| view.save_credentials(cx))),
                         ),
                     )
             }
-            KeyForm::Rename { name, .. } => panel.child(field("配置名称", name, true, busy)).child(
+            KeyForm::Rename { name, .. } => panel.child(field(tr("配置名称", "Profile name"), name, true, busy)).child(
                 form_actions().child(cancel).child(
-                    action("save-name", "保存名称", true, busy)
+                    action("save-name", tr("保存名称", "Save name"), true, busy)
                         .on_click(cx.listener(|view, _, _, cx| view.rename_profile(cx))),
                 ),
             ),
@@ -1014,10 +1091,10 @@ impl SignerTools {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("APK 签名模式"),
+                        .child(tr("APK 签名模式", "APK signing mode")),
                 )
                 .child(div().flex().gap_2().children(
-                    [("自动匹配 APK", false), ("自定义", true)].map(|(label, choice)| {
+                    [(tr("自动匹配 APK", "Automatic"), false), (tr("自定义", "Custom"), true)].map(|(label, choice)| {
                         action(label, label, *custom == choice, busy).on_click(cx.listener(
                             move |view, _, _, cx| {
                                 if let Some(KeyForm::Schemes { custom, .. }) = &mut view.keys.form {
@@ -1062,11 +1139,14 @@ impl SignerTools {
                     div()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("v4 会额外生成 .idsig，需要同时启用 v2 或 v3。AAB 使用 JAR 签名。"),
+                        .child(tr(
+                            "v4 会额外生成 .idsig，需要同时启用 v2 或 v3。AAB 使用 JAR 签名。",
+                            "v4 creates a separate .idsig file and requires v2 or v3. AAB files use JAR signing.",
+                        )),
                 )
                 .child(
                     form_actions().child(cancel).child(
-                        action("save-apk-modes", "保存签名模式", true, busy)
+                        action("save-apk-modes", tr("保存签名模式", "Save signing mode"), true, busy)
                             .on_click(cx.listener(|view, _, _, cx| view.save_schemes(cx))),
                     ),
                 ),
